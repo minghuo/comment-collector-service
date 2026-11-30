@@ -28,7 +28,7 @@ import java.util.stream.Collectors;
  * 供应商调用管线（§9.2，借鉴 B-12/B-19）：把散落在门面里的横切关注点收敛成**显式装饰器链**。
  *
  * <pre>
- * Bulkhead → CircuitBreaker → RateLimit → Retry → Timeout → provider.fetchComments(request)
+ * Bulkhead → CircuitBreaker → Retry → RateLimit → Timeout → provider.fetchComments(request)
  * </pre>
  *
  * <p>装配顺序由各阶段的 {@link ProviderInvocationStage#order()} 决定（小的在外层），

@@ -126,7 +126,7 @@ public final class LinkPlatformRouter {
             rule("小红书", "xhs", "comment", XHS_URL),
             rule("抖音", "douyin", "comment", DOUYIN_URL),
             rule("今日头条", "toutiao", "comment", TOUTIAO_URL),
-            // 微博：平台内存在 local（local_crawler，依赖 cookie）与 golaxy（weibo_official）双供应商
+            // 微博：平台内存在 local（weibo_local，依赖 cookie）与 golaxy（weibo_official）双供应商
             new RouteRule("微博", "weibo", "comment", WEIBO_ANY_URL,
                     Set.of(Capability.LOGIN_STATE), Set.of(),  // 有 cookie → 走本地采集
                     WEIBO_STATUS_URL,

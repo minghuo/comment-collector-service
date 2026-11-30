@@ -32,7 +32,7 @@ import java.util.List;
  *   "status": true,
  *   "providers": [
  *     {
- *       "provider_key": "local_crawler",
+ *       "provider_key": "weibo_local",
  *       "name": "本地爬虫",
  *       "rate_per_second": 0.5,
  *       "max_retry": 1,

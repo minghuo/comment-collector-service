@@ -10,7 +10,7 @@ package com.sysj.collector.core.pipeline;
  *
  * <p>因此管线不再绑定 {@code CommentCollectRequest}：评论采集（{@code CommentCollectRequest}）
  * 与账号历史（{@code AccountHistoryRequest}）等不同功能共用同一条
- * Bulkhead → CircuitBreaker → RateLimit → Retry → Timeout 链，
+ * Bulkhead → CircuitBreaker → Retry → RateLimit → Timeout 链，
  * 新增功能只需让请求类实现本接口，不需要复制一份管线。
  */
 public interface PipelineRequest {

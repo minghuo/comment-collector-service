@@ -186,7 +186,7 @@ collector.ratelimit.persist-interval-seconds=30
 collector.ratelimit.key-ttl-seconds=86400
 
 # ===== 供应商调用管线（可选，有默认值）=====
-# 装配顺序：Bulkhead → CircuitBreaker → RateLimit → Retry → Timeout
+# 装配顺序：Bulkhead → CircuitBreaker → Retry → RateLimit → Timeout
 # 总开关；置 false 时所有阶段直连供应商（压测/排障用）
 collector.pipeline.enabled=true
 # 单次调用超时（毫秒）；供应商配置 providers[].timeout_ms 优先，0 = 不限时。

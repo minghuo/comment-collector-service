@@ -36,7 +36,7 @@ import java.util.List;
  *     {
  *       "platformCode": "weibo",
  *       "featureCode": "comment",
- *       "providerOrder": ["company_a", "local_crawler", "weibo_official"],
+ *       "providerOrder": ["company_a", "weibo_local", "weibo_official"],
  *       "activationThreshold": 5
  *     }
  *   ]
@@ -102,9 +102,9 @@ public class UserTierConfig {
          *
          * <p>示例：
          * <ul>
-         *   <li>ENTERPRISE: ["weibo_official", "company_a", "local_crawler"] —— 官方优先</li>
-         *   <li>VIP:        ["company_a", "local_crawler", "weibo_official"] —— A公司优先</li>
-         *   <li>NORMAL:     ["local_crawler", "company_a", "weibo_official"] —— 本地爬虫优先</li>
+         *   <li>ENTERPRISE: ["weibo_official", "company_a", "weibo_local"] —— 官方优先</li>
+         *   <li>VIP:        ["company_a", "weibo_local", "weibo_official"] —— A公司优先</li>
+         *   <li>NORMAL:     ["weibo_local", "company_a", "weibo_official"] —— 本地爬虫优先</li>
          * </ul>
          */
         private List<String> providerOrder;
