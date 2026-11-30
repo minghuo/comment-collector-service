@@ -62,6 +62,8 @@ class LinkPlatformRouterTest {
         assertRoute("douyin", DOUYIN_VIDEO, false);
         assertRoute("toutiao", TOUTIAO_POST, true);
         assertRoute("wechat_video", "https://channels.weixin.qq.com/web/pages/feed?eid=EqVqHk", false);
+        assertRoute("wechat_video",
+                "https://channels.weixin.qq.com/finder-preview/pages/sph?id=Ap1YLCL7Ii", false);
         assertRoute("wechat", "https://mp.weixin.qq.com/s/AbC-123xyz", true);
     }
 

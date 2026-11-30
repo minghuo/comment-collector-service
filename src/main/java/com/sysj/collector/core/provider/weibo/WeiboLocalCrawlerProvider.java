@@ -39,7 +39,8 @@ import java.util.Map;
  *   <li>{@code mid} —— 微博 id；为空时回退 {@code request.targetId}（必填）</li>
  *   <li>{@code uid} —— 微博作者 uid（接口要求，可空）</li>
  *   <li>{@code cookie} —— 微博登录 Cookie，<b>必填</b>（同时用于提取 XSRF-TOKEN）</li>
- *   <li>{@code sort} —— 排序：{@code hot}（默认）/ {@code time}</li>
+ *   <li>{@code sort} —— 排序对应接口 {@code flow}：{@code 0} 热度（默认）/ {@code 1} 时间；
+ *       兼容别名 {@code hot}/{@code time}</li>
  *   <li>{@code maxId} —— 上一页返回的游标，首次不传</li>
  *   <li>{@code replay} —— {@code 1}/{@code true} 时采二级评论，<b>必须同时传 {@code commentId}</b>（父评论 id）；
  *       缺 {@code commentId} 时降级为一级评论并打 WARN 日志</li>
@@ -213,7 +214,7 @@ public class WeiboLocalCrawlerProvider implements CommentProvider {
             uid = WeiboUrlParser.resolveUid(extra.get("uid"), fromUrl);
         }
         String cookie = extra.get("cookie");
-        String sort = StringUtils.defaultIfBlank(extra.get("sort"), "hot");
+        String flow = normalizeWeiboFlow(extra.get("sort"));
         String maxId = extra.get("maxId");
         boolean replayRequested = "1".equals(extra.get("replay")) || "true".equalsIgnoreCase(extra.get("replay"));
         // 二级评论必须指定父评论 id：replay 时 buildComments 的 id 参数是「父评论 id」，
@@ -229,17 +230,18 @@ public class WeiboLocalCrawlerProvider implements CommentProvider {
         if (StringUtils.isBlank(cookie)) {
             throw new CollectorException("微博评论采集缺少 Cookie（extra.cookie），微博接口必须登录态");
         }
-        log.debug("[weibo-local] 评论采集: mid={} uid={} sort={} maxId={} parentCommentId={}", mid, uid, sort, maxId, parentCommentId);
+        log.debug("[weibo-local] 评论采集: mid={} uid={} flow={} maxId={} parentCommentId={}",
+                mid, uid, flow, maxId, parentCommentId);
 
         int isMix = parentCommentId != null ? 1 : 0;
         int fetchLevel = parentCommentId != null ? 1 : 0;
         // 二级评论时 id 是父评论 id；一级评论时 id 是微博 mid
         String idParam = parentCommentId != null ? parentCommentId : mid;
 
-        // 修 R8：sort/mid/uid/maxId 都来自调用方 extra，必须编码后拼 query
-        // （isMix/fetchLevel 是本类算出的 int，无需编码）
+        // 修 R8：mid/uid/maxId 都来自调用方 extra，必须编码后拼 query
+        // （flow/isMix/fetchLevel 是本类算出的数字，无需编码）
         StringBuilder apiUrl = new StringBuilder(API_URL)
-                .append("?flow=").append(ProviderUrls.encodeParam(sort))
+                .append("?flow=").append(flow)
                 .append("&is_reload=1&id=").append(ProviderUrls.encodeParam(idParam))
                 .append("&is_show_bulletin=2&is_mix=").append(isMix)
                 .append("&count=20&uid=").append(uid == null ? "" : ProviderUrls.encodeParam(uid))
@@ -360,5 +362,19 @@ public class WeiboLocalCrawlerProvider implements CommentProvider {
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
         }
+    }
+
+    /**
+     * 微博 {@code flow}：热度 {@code 0}、时间 {@code 1}。
+     * 兼容历史别名 {@code hot}/{@code time}；无法识别时回退热度。
+     */
+    static String normalizeWeiboFlow(String sort) {
+        if (StringUtils.isBlank(sort) || "0".equals(sort) || "hot".equalsIgnoreCase(sort)) {
+            return "0";
+        }
+        if ("1".equals(sort) || "time".equalsIgnoreCase(sort)) {
+            return "1";
+        }
+        return "0";
     }
 }

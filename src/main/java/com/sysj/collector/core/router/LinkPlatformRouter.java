@@ -60,7 +60,8 @@ public final class LinkPlatformRouter {
             url.contains("mp.weixin.qq.com/recweb/clientjump?feed_id")
                     || url.contains("channels.weixin.qq.com/web/pages/feed?eid")
                     || url.contains("channels.weixin.qq.com/mobile/commonFinderJsApi.html")
-                    || url.contains("weixin.qq.com/sph/");
+                    || url.contains("weixin.qq.com/sph/")
+                    || url.contains("finder-preview/pages/sph?id=");
 
     private static final Predicate<String> XHS_URL =
             url -> StringUtils.isNotBlank(CommonExtractor.extractorXhsNoteId(url));

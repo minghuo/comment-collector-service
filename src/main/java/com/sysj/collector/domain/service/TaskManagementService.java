@@ -588,7 +588,7 @@ public class TaskManagementService implements TaskResultListener {
     /**
      * 解析任务参数为供应商 {@code extra}。
      *
-     * <p>{@code requestParams} 是 JSON 字符串（如 {@code {"cookie":"...","sort":"hot","page":1}}），
+     * <p>{@code requestParams} 是 JSON 字符串（如 {@code {"cookie":"...","sort":"0","page":1}}），
      * 值统一转成字符串后交给供应商。
      */
     private Map<String, String> parseExtra(String requestParams) {
