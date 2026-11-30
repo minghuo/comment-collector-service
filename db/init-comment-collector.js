@@ -29,7 +29,8 @@
  * ⚠️ provider_key 必须与 Spring Bean 名称完全一致
  *   应用通过 ApplicationContext.getBean(providerKey, CommentProvider.class) 取实现类。
  *   当前已注册的 Bean 名称（来自 @Component 注解）：
- *     bilibili_golaxy / bilibili_local / douyin_golaxy / douyin_local / xhs_golaxy / xhs_local / toutiao_local
+ *     bilibili_golaxy / bilibili_local / douyin_golaxy / douyin_local / kuaishou_golaxy
+ *     xhs_golaxy / xhs_local / toutiao_local
  *     weibo_official / weibo_local / weibo_repost_local
  *     wechat_sy / wechat_video_sy
  *     账号历史（AccountHistoryProvider）：toutiao_account_history / xhs_account_history
@@ -129,6 +130,15 @@ const FEATURE_CONFIGS = [
       // a_bogus 为纯算实现（core/provider/douyin/sign），无需浏览器；翻页在供应商内按 page→cursor 换算
       // THROTTLE_QUEUE：自动翻页页间密集，REJECT 会立即失败并计入熔断形成恶性循环（与微博/B站本地一致）
       { provider_key: 'douyin_local', name: '抖音-本地爬虫', rate_per_second: 0.5, max_retry: 3, priority: 20, is_healthy: true, max_concurrency: 2, timeout_ms: 20000, flow_effect: 'THROTTLE_QUEUE', max_queue_wait_ms: 30000, capabilities: ['COMMENT','SUB_COMMENT','PAGE_PAGING','LOGIN_STATE','PROXY','SYNC_SUPPORTED'] },
+    ],
+  },
+  {
+    platform_code: 'kuaishou',
+    feature_code: 'comment',
+    feature_name: '快手评论采集',
+    providers: [
+      // 中科天玑渠道；游标分页与小红书一致（/kuaishou、/reply/kuaishou）
+      { provider_key: 'kuaishou_golaxy', name: '快手-中科天玑接口', rate_per_second: 1.0, max_retry: 3, priority: 10, is_healthy: true, max_concurrency: 4, timeout_ms: 15000, capabilities: ['COMMENT','SUB_COMMENT','CURSOR_PAGING','SYNC_SUPPORTED'] },
     ],
   },
   {

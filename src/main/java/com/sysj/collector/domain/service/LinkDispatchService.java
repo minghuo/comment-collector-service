@@ -3,6 +3,7 @@ package com.sysj.collector.domain.service;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.sysj.collector.core.router.LinkPlatformRouter;
+import com.sysj.collector.core.router.ShortLinkExpander;
 import com.sysj.collector.domain.document.MasterTask;
 import com.sysj.collector.domain.dao.MasterTaskDao;
 import com.sysj.collector.exception.CollectorException;
@@ -95,6 +96,8 @@ public class LinkDispatchService {
                 linkResults.add(result(raw, "INVALID", null, null, DispatchErrorCodes.INVALID_LINK, reason));
                 continue;
             }
+            // 短链先展开再路由/入库，否则 v.douyin.com / v.kuaishou.com / b23.tv 等无法命中平台规则
+            url = ShortLinkExpander.expand(url);
             if (!urls.add(url)) {
                 continue;
             }

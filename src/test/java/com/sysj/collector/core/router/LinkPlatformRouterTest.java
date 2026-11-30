@@ -64,6 +64,12 @@ class LinkPlatformRouterTest {
         assertRoute("wechat_video", "https://channels.weixin.qq.com/web/pages/feed?eid=EqVqHk", false);
         assertRoute("wechat_video",
                 "https://channels.weixin.qq.com/finder-preview/pages/sph?id=Ap1YLCL7Ii", false);
+        assertRoute("wechat_video",
+                "http://weixin.qq.com/export/UzFfBgAAxPyGcB9wGhHKk8zT4DCKj396ewUiyine7UpaX3D2Hw", false);
+        assertRoute("kuaishou", "https://www.kuaishou.com/short-video/3xthsc5x7shit4w", false);
+        // 短链展开后的 chenzhongtech /fw/photo 落地页
+        assertRoute("kuaishou",
+                "https://v.m.chenzhongtech.com/fw/photo/3x3yh3yqj24ivhc?photoId=3x3yh3yqj24ivhc", false);
         assertRoute("wechat", "https://mp.weixin.qq.com/s/AbC-123xyz", true);
     }
 
@@ -101,8 +107,10 @@ class LinkPlatformRouterTest {
     @Test
     void unsupportedOrBlankReturnsNull() {
         assertNull(LinkPlatformRouter.route("https://www.baidu.com/s?wd=test", true));
-        // B站短链：仅接受 bilibili.com 域名
+        // B站短链：路由器只认长链；分派/建任务前由 ShortLinkExpander 展开为 bilibili.com
         assertNull(LinkPlatformRouter.route("https://b23.tv/abcXYZ", false));
+        assertNull(LinkPlatformRouter.route("https://v.douyin.com/Odf_u8DPclk/", false));
+        assertNull(LinkPlatformRouter.route("https://v.kuaishou.com/KvT1kUEx", false));
         assertNull(LinkPlatformRouter.route("", false));
         assertNull(LinkPlatformRouter.route(null, false));
     }

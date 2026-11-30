@@ -20,6 +20,7 @@ public final class CommentDataType {
     public static final String WECHAT_VIDEO_COMMENT = "wechat_video_comment";
     public static final String BILIBILI_COMMENT = "bilibili_comment";
     public static final String DOUYIN_COMMENT = "douyin_comment";
+    public static final String KUAISHOU_COMMENT = "kuaishou_comment";
     public static final String XHS_COMMENT = "xhs_comment";
     public static final String TOUTIAO_COMMENT = "toutiao_comment";
     // 社区类平台（对照 auto-task-web 的集合名）
@@ -55,6 +56,9 @@ public final class CommentDataType {
         }
         if ("douyin".equalsIgnoreCase(platformCode)) {
             return DOUYIN_COMMENT;
+        }
+        if ("kuaishou".equalsIgnoreCase(platformCode) || "ks".equalsIgnoreCase(platformCode)) {
+            return KUAISHOU_COMMENT;
         }
         if ("xhs".equalsIgnoreCase(platformCode) || "xiaohongshu".equalsIgnoreCase(platformCode)) {
             return XHS_COMMENT;

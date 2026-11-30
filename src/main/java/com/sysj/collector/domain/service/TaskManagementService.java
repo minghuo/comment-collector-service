@@ -3,6 +3,7 @@ package com.sysj.collector.domain.service;
 
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.sysj.collector.core.router.ShortLinkExpander;
 import com.sysj.collector.domain.document.MasterTask;
 import com.sysj.collector.domain.document.SubTask;
 import com.sysj.collector.domain.document.TaskStatuses;
@@ -175,10 +176,11 @@ public class TaskManagementService implements TaskResultListener {
      */
     private MasterTask doCreateMasterTask(TaskCreateCommand cmd, int reservedSlots) {
 
-        // 0.5 链接去重（保序）：同一主任务内重复链接只建一个子任务，
-        //     与 sub_task (master_task_id, link) 唯一索引对齐；多预留的名额由调用方 finally 归还
+        // 0.5 短链展开 + 去重（保序）：同一主任务内重复链接只建一个子任务，
+        //     与 sub_task (master_task_id, link) 唯一索引对齐；多预留的名额由调用方 finally 归还。
+        //     显式平台建任务也会走到这里，故 v.douyin.com / b23.tv 等在入库前展开，供 mid 解析。
         List<String> dedupedLinks = new ArrayList<>(new LinkedHashSet<>(
-                cmd.getLinks() == null ? List.of() : cmd.getLinks()));
+                expandLinks(cmd.getLinks())));
 
         // 1. 创建主任务
         MasterTask masterTask = new MasterTask();
@@ -617,6 +619,21 @@ public class TaskManagementService implements TaskResultListener {
         return configService.loadUserTierConfig(tierCode)
                 .map(UserTierConfig::getPriority)
                 .orElse(999);
+    }
+
+    /** 对每条链接做短链展开；空列表安全。 */
+    private static List<String> expandLinks(List<String> links) {
+        if (links == null || links.isEmpty()) {
+            return List.of();
+        }
+        List<String> expanded = new ArrayList<>(links.size());
+        for (String link : links) {
+            if (link == null) {
+                continue;
+            }
+            expanded.add(ShortLinkExpander.expand(link));
+        }
+        return expanded;
     }
 
     /**

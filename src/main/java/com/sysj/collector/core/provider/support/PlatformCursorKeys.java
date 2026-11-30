@@ -46,6 +46,7 @@ public final class PlatformCursorKeys {
             Map.entry("weibo:repost", CURSOR_NEXT_ID),
             Map.entry("bilibili:comment", CURSOR_CURSOR),
             Map.entry("xhs:comment", CURSOR_CURSOR),
+            Map.entry("kuaishou:comment", CURSOR_CURSOR),
             Map.entry("wechat:comment", CURSOR_BUFFER),
             Map.entry("wechat_video:comment", CURSOR_BUFFER),
             Map.entry("douyin:comment", PAGE),

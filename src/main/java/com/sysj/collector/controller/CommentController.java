@@ -303,7 +303,8 @@ public class CommentController {
      * @param page     页码，从 1 开始
      * @param size     每页条数
      * @param dataType 可选，按数据类型过滤（weibo_comment / weibo_repost / wechat_comment /
-     *                 wechat_video_comment / bilibili_comment / douyin_comment / xhs_comment / toutiao_comment）
+     *                 wechat_video_comment / bilibili_comment / douyin_comment / kuaishou_comment /
+     *                 xhs_comment / toutiao_comment）
      */
     @GetMapping("/tasks/{taskId}/comments")
     @Operation(summary = "分页查询采集结果", description = "按任务读取已落库的评论/转发数据")

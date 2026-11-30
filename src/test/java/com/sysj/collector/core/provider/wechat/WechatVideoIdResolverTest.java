@@ -22,6 +22,14 @@ class WechatVideoIdResolverTest {
     }
 
     @Test
+    void extractWeixinExportDirectLink() {
+        String url = "http://weixin.qq.com/export/UzFfBgAAxPyGcB9wGhHKk8zT4DCKj396ewUiyine7UpaX3D2Hw";
+        assertEquals(
+                "export/UzFfBgAAxPyGcB9wGhHKk8zT4DCKj396ewUiyine7UpaX3D2Hw",
+                WechatVideoIdResolver.extractRawVideoId(url));
+    }
+
+    @Test
     void numericCandidateReturnedDirectly() {
         assertEquals("14305265330200975384",
                 WechatVideoIdResolver.resolveNumericVideoId(

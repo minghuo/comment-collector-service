@@ -3,6 +3,7 @@ package com.sysj.collector.core.router;
 import com.bewilder.filter.CommonExtractor;
 import com.bewilder.weibo.WeiboTool;
 import com.sysj.collector.core.provider.Capability;
+import com.sysj.collector.core.provider.support.PlatformUrlIds;
 import com.sysj.collector.model.DispatchErrorCodes;
 import org.apache.commons.lang3.StringUtils;
 
@@ -61,7 +62,8 @@ public final class LinkPlatformRouter {
                     || url.contains("channels.weixin.qq.com/web/pages/feed?eid")
                     || url.contains("channels.weixin.qq.com/mobile/commonFinderJsApi.html")
                     || url.contains("weixin.qq.com/sph/")
-                    || url.contains("finder-preview/pages/sph?id=");
+                    || url.contains("finder-preview/pages/sph?id=")
+                    || url.contains("weixin.qq.com/export/");
 
     private static final Predicate<String> XHS_URL =
             url -> StringUtils.isNotBlank(CommonExtractor.extractorXhsNoteId(url));
@@ -71,6 +73,9 @@ public final class LinkPlatformRouter {
 
     private static final Predicate<String> TOUTIAO_URL =
             url -> StringUtils.isNotBlank(CommonExtractor.extractorToutiaoMid(url));
+
+    /** 含 short-video / fw/photo（短链展开后的 chenzhongtech 落地页）。 */
+    private static final Predicate<String> KUAISHOU_URL = PlatformUrlIds::isKuaishouContentUrl;
 
     // ── 社区类平台（auto-task-web 同款规则，顺序敏感：更具体的放前面） ──────
 
@@ -126,6 +131,7 @@ public final class LinkPlatformRouter {
             rule("小米社区", "xiaomi_bbs", "comment", XIAOMI_URL),
             rule("小红书", "xhs", "comment", XHS_URL),
             rule("抖音", "douyin", "comment", DOUYIN_URL),
+            rule("快手", "kuaishou", "comment", KUAISHOU_URL),
             rule("今日头条", "toutiao", "comment", TOUTIAO_URL),
             // 微博：平台内存在 local（weibo_local，依赖 cookie）与 golaxy（weibo_official）双供应商
             new RouteRule("微博", "weibo", "comment", WEIBO_ANY_URL,

@@ -11,8 +11,8 @@ import org.apache.commons.lang3.StringUtils;
  * <p>对照 auto-task-web {@code WechatVideoCommentProcessor}：
  * <ul>
  *   <li>链接直接带数字 id（如 {@code weixin.qq.com/数字}、{@code feed_id=数字}）→ 直接用；</li>
- *   <li>{@code eid=export/xxx}、commonFinderJsApi 密文、{@code finder-preview/pages/sph?id=} 短 id
- *       等非数字形态 → 调互动量全字段更新解析出 mid。</li>
+ *   <li>{@code eid=export/xxx}、{@code weixin.qq.com/export/xxx} 直链、commonFinderJsApi 密文、
+ *       {@code finder-preview/pages/sph?id=} 短 id 等非数字形态 → 调互动量全字段更新解析出 mid。</li>
  * </ul>
  */
 @Slf4j
@@ -59,6 +59,16 @@ final class WechatVideoIdResolver {
             if (StringUtils.isNotBlank(fromLib)) {
                 return fromLib;
             }
+            // weixin.qq.com/export/<密文>（CommonExtractor 尚未覆盖）
+            if (url.contains("weixin.qq.com/export/")) {
+                int idx = url.indexOf("weixin.qq.com/export/");
+                String tail = url.substring(idx + "weixin.qq.com/".length());
+                int cut = indexOfQueryOrFragment(tail);
+                String exportId = cut < 0 ? tail : tail.substring(0, cut);
+                if (StringUtils.isNotBlank(exportId)) {
+                    return exportId;
+                }
+            }
             // finder-preview 短链：?id=Ap1YLCL7Ii（bewilder-tools 当前未覆盖）
             if (url.contains("finder-preview/pages/sph")) {
                 HttpUrl httpUrl = HttpUrl.parse(url);
@@ -73,6 +83,18 @@ final class WechatVideoIdResolver {
             log.warn("提取视频号原始 id 失败, url={}: {}", url, e.getMessage());
         }
         return null;
+    }
+
+    private static int indexOfQueryOrFragment(String value) {
+        int q = value.indexOf('?');
+        int h = value.indexOf('#');
+        if (q < 0) {
+            return h;
+        }
+        if (h < 0) {
+            return q;
+        }
+        return Math.min(q, h);
     }
 
     private static String firstUrl(String pageUrl, String rawCandidate) {

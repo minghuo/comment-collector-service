@@ -22,8 +22,8 @@
 		<maven.compiler.source>21</maven.compiler.source>
 		<maven.compiler.target>21</maven.compiler.target>
 		<project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
-		<bewilder-tools.version>2.0.11.7</bewilder-tools.version>
-		<http-client-utils.version>2.1.2</http-client-utils.version>
+		<bewilder-tools.version>2.0.11.8</bewilder-tools.version>
+		<http-client-utils.version>2.1.6.1</http-client-utils.version>
 		<skipTests>true</skipTests>
 	</properties>
 
