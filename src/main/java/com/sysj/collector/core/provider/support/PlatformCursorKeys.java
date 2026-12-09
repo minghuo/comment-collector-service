@@ -55,6 +55,13 @@ public final class PlatformCursorKeys {
             Map.entry("toutiao:account_history", CURSOR_MAX_BEHOT_TIME),
             // 账号历史：小红书 user_posted 用 opaque cursor
             Map.entry("xhs:account_history", CURSOR_CURSOR),
+            Map.entry("douyin:account_history", CURSOR_CURSOR),
+            Map.entry("kuaishou:account_history", CURSOR_CURSOR),
+            Map.entry("bilibili:account_history", PAGE),
+            Map.entry("zhihu:account_history", CURSOR_CURSOR),
+            Map.entry("wechat:account_history", CURSOR_CURSOR),
+            Map.entry("wechat_video:account_history", CURSOR_BUFFER),
+            Map.entry("zhihu:comment", CURSOR_CURSOR),
             // 社区类平台（阶段：多平台补充）
             Map.entry("tieba:comment", PAGE),              // 页码分页（主列表/楼中楼均页码）
             Map.entry("honor_bbs:comment", PAGE),          // 页码分页（Discuz 超页钳制，无子回复接口）

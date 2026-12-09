@@ -91,24 +91,30 @@ public class AccountHistoryItem {
      * {@link #extra} 的 {@code xsecToken}，由上层拼链接时决定是否附加。
      */
     public static AccountHistoryItem buildFromXhs(String dataStr) {
-        String itemId = firstNonBlank(dataStr, "$.id", "$.note_id", "$.note_card.note_id");
+        String itemId = firstNonBlank(dataStr, "$.id", "$.note_id", "$.note_card.note_id", "$.cursor");
         return AccountHistoryItem.builder()
                 .itemId(itemId)
-                .accountId(firstNonBlank(dataStr, "$.note_card.user.user_id", "$.user.user_id"))
-                .accountName(firstNonBlank(dataStr, "$.note_card.user.nickname", "$.user.nickname"))
+                .accountId(firstNonBlank(dataStr, "$.note_card.user.user_id", "$.user.user_id", "$.user_id"))
+                .accountName(firstNonBlank(dataStr, "$.note_card.user.nickname", "$.user.nickname", "$.nickname"))
                 .title(firstNonBlank(dataStr, "$.note_card.display_title", "$.display_title",
                         "$.note_card.title", "$.title"))
                 .summary(firstNonBlank(dataStr, "$.note_card.desc", "$.desc",
                         "$.note_card.summary", "$.summary"))
                 .url(itemId == null ? null : "https://www.xiaohongshu.com/explore/" + itemId)
                 .coverUrl(firstNonBlank(dataStr, "$.note_card.cover.url_default", "$.note_card.cover.url",
-                        "$.cover.url_default", "$.cover.url"))
+                        "$.cover.url_default", "$.cover.url", "$.cover", "$.images[0]"))
                 .itemType(xhsItemType(dataStr))
                 .publishTime(epochMillis(firstNonBlank(dataStr, "$.note_card.time", "$.time",
-                        "$.note_card.create_time")))
-                .commentCount(longOrNull(firstNonBlank(dataStr, "$.note_card.interact_info.comment_count")))
-                .diggCount(longOrNull(firstNonBlank(dataStr, "$.note_card.interact_info.liked_count")))
-                .repostCount(longOrNull(firstNonBlank(dataStr, "$.note_card.interact_info.share_count")))
+                        "$.note_card.create_time", "$.create_time", "$.timestamp")))
+                .commentCount(longOrNull(firstNonBlank(dataStr,
+                        "$.note_card.interact_info.comment_count", "$.interact_info.comment_count",
+                        "$.comment_count", "$.comments_count")))
+                .diggCount(longOrNull(firstNonBlank(dataStr,
+                        "$.note_card.interact_info.liked_count", "$.interact_info.liked_count",
+                        "$.liked_count", "$.like_count")))
+                .repostCount(longOrNull(firstNonBlank(dataStr,
+                        "$.note_card.interact_info.share_count", "$.interact_info.share_count",
+                        "$.share_count")))
                 .insertTime(System.currentTimeMillis())
                 .extra(xhsExtra(dataStr))
                 .build();
@@ -128,6 +134,127 @@ public class AccountHistoryItem {
         java.util.Map<String, Object> extra = new java.util.LinkedHashMap<>();
         extra.put("xsecToken", xsecToken);
         return extra;
+    }
+
+    /** 抖音用户作品（TikHub App V3 aweme 列表元素）。 */
+    public static AccountHistoryItem buildFromDouyin(String dataStr) {
+        String itemId = firstNonBlank(dataStr, "$.aweme_id", "$.awemeId", "$.id");
+        return AccountHistoryItem.builder()
+                .itemId(itemId)
+                .accountId(firstNonBlank(dataStr, "$.author.uid", "$.author_user_id", "$.uid"))
+                .accountName(firstNonBlank(dataStr, "$.author.nickname", "$.nickname"))
+                .title(firstNonBlank(dataStr, "$.desc", "$.title"))
+                .summary(firstNonBlank(dataStr, "$.desc"))
+                .url(itemId == null ? null : "https://www.douyin.com/video/" + itemId)
+                .coverUrl(firstNonBlank(dataStr, "$.video.cover.url_list[0]",
+                        "$.video.origin_cover.url_list[0]", "$.cover"))
+                .itemType("video")
+                .publishTime(epochMillis(firstNonBlank(dataStr, "$.create_time", "$.createTime")))
+                .commentCount(longOrNull(firstNonBlank(dataStr, "$.statistics.comment_count")))
+                .diggCount(longOrNull(firstNonBlank(dataStr, "$.statistics.digg_count")))
+                .repostCount(longOrNull(firstNonBlank(dataStr, "$.statistics.share_count")))
+                .insertTime(System.currentTimeMillis())
+                .build();
+    }
+
+    /** 快手用户作品。 */
+    public static AccountHistoryItem buildFromKuaishou(String dataStr) {
+        String itemId = firstNonBlank(dataStr, "$.photo_id", "$.photoId", "$.id");
+        return AccountHistoryItem.builder()
+                .itemId(itemId)
+                .accountId(firstNonBlank(dataStr, "$.user_id", "$.userId", "$.authorId"))
+                .accountName(firstNonBlank(dataStr, "$.user_name", "$.userName", "$.authorName"))
+                .title(firstNonBlank(dataStr, "$.caption", "$.title", "$.desc"))
+                .summary(firstNonBlank(dataStr, "$.caption", "$.desc"))
+                .url(itemId == null ? null : "https://www.kuaishou.com/short-video/" + itemId)
+                .coverUrl(firstNonBlank(dataStr, "$.cover_url", "$.coverUrl", "$.thumbnail_url"))
+                .itemType("video")
+                .publishTime(epochMillis(firstNonBlank(dataStr, "$.timestamp", "$.createTime", "$.time")))
+                .commentCount(longOrNull(firstNonBlank(dataStr, "$.comment_count", "$.commentCount")))
+                .diggCount(longOrNull(firstNonBlank(dataStr, "$.like_count", "$.likeCount")))
+                .insertTime(System.currentTimeMillis())
+                .build();
+    }
+
+    /** B站用户投稿。 */
+    public static AccountHistoryItem buildFromBilibili(String dataStr) {
+        String itemId = firstNonBlank(dataStr, "$.aid", "$.bvid", "$.id");
+        String bvid = firstNonBlank(dataStr, "$.bvid");
+        return AccountHistoryItem.builder()
+                .itemId(itemId)
+                .accountId(firstNonBlank(dataStr, "$.mid", "$.owner.mid", "$.author.mid"))
+                .accountName(firstNonBlank(dataStr, "$.author", "$.owner.name", "$.name"))
+                .title(firstNonBlank(dataStr, "$.title"))
+                .summary(firstNonBlank(dataStr, "$.description", "$.desc"))
+                .url(bvid != null ? "https://www.bilibili.com/video/" + bvid
+                        : (itemId == null ? null : "https://www.bilibili.com/video/av" + itemId))
+                .coverUrl(firstNonBlank(dataStr, "$.pic", "$.cover", "$.cover.url"))
+                .itemType("video")
+                .publishTime(epochMillis(firstNonBlank(dataStr, "$.created", "$.pubdate", "$.ctime")))
+                .commentCount(longOrNull(firstNonBlank(dataStr, "$.comment", "$.stat.reply")))
+                .diggCount(longOrNull(firstNonBlank(dataStr, "$.stat.like", "$.like", "$.favorites")))
+                .readCount(longOrNull(firstNonBlank(dataStr, "$.play", "$.stat.view", "$.view")))
+                .insertTime(System.currentTimeMillis())
+                .build();
+    }
+
+    /** 知乎用户回答。 */
+    public static AccountHistoryItem buildFromZhihu(String dataStr) {
+        String itemId = firstNonBlank(dataStr, "$.id", "$.answer_id");
+        String questionId = firstNonBlank(dataStr, "$.question.id", "$.question_id");
+        return AccountHistoryItem.builder()
+                .itemId(itemId)
+                .accountId(firstNonBlank(dataStr, "$.author.id", "$.author.url_token", "$.author_id"))
+                .accountName(firstNonBlank(dataStr, "$.author.name", "$.authorName"))
+                .title(firstNonBlank(dataStr, "$.question.title", "$.title"))
+                .summary(firstNonBlank(dataStr, "$.excerpt", "$.content"))
+                .url(questionId != null && itemId != null
+                        ? "https://www.zhihu.com/question/" + questionId + "/answer/" + itemId
+                        : null)
+                .coverUrl(null)
+                .itemType("answer")
+                .publishTime(epochMillis(firstNonBlank(dataStr, "$.created_time", "$.updated_time", "$.created")))
+                .commentCount(longOrNull(firstNonBlank(dataStr, "$.comment_count")))
+                .diggCount(longOrNull(firstNonBlank(dataStr, "$.voteup_count", "$.thanks_count")))
+                .insertTime(System.currentTimeMillis())
+                .build();
+    }
+
+    /** 微信公众号文章列表元素（TikHub 精简结构用 snake_case：app_msg_id 等）。 */
+    public static AccountHistoryItem buildFromWechatMp(String dataStr) {
+        String itemId = firstNonBlank(dataStr, "$.app_msg_id", "$.appmsgid", "$.aid", "$.id", "$.msg_id");
+        return AccountHistoryItem.builder()
+                .itemId(itemId)
+                .accountId(firstNonBlank(dataStr, "$.username", "$.author", "$.biz", "$.biz_username"))
+                .accountName(firstNonBlank(dataStr, "$.author_name", "$.author", "$.nick_name"))
+                .title(firstNonBlank(dataStr, "$.title", "$.content_title"))
+                .summary(firstNonBlank(dataStr, "$.digest", "$.summary"))
+                .url(firstNonBlank(dataStr, "$.content_url", "$.url", "$.link"))
+                .coverUrl(firstNonBlank(dataStr, "$.cover", "$.cdn_url", "$.thumb_url"))
+                .itemType("article")
+                .publishTime(epochMillis(firstNonBlank(dataStr,
+                        "$.update_time", "$.create_time", "$.datetime", "$.createTime")))
+                .insertTime(System.currentTimeMillis())
+                .build();
+    }
+
+    /** 微信视频号作品。 */
+    public static AccountHistoryItem buildFromWechatChannels(String dataStr) {
+        String itemId = firstNonBlank(dataStr, "$.objectId", "$.object_id", "$.id", "$.exportId");
+        return AccountHistoryItem.builder()
+                .itemId(itemId)
+                .accountId(firstNonBlank(dataStr, "$.username", "$.nickname", "$.finderUsername"))
+                .accountName(firstNonBlank(dataStr, "$.nickname", "$.nickName"))
+                .title(firstNonBlank(dataStr, "$.description", "$.desc", "$.caption"))
+                .summary(firstNonBlank(dataStr, "$.description", "$.desc"))
+                .url(null)
+                .coverUrl(firstNonBlank(dataStr, "$.coverUrl", "$.cover_url", "$.thumbUrl"))
+                .itemType("video")
+                .publishTime(epochMillis(firstNonBlank(dataStr, "$.createTime", "$.createtime", "$.time")))
+                .commentCount(longOrNull(firstNonBlank(dataStr, "$.commentCount", "$.comment_count")))
+                .diggCount(longOrNull(firstNonBlank(dataStr, "$.likeCount", "$.like_count")))
+                .insertTime(System.currentTimeMillis())
+                .build();
     }
 
     /**

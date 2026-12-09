@@ -33,8 +33,12 @@
  *     xhs_golaxy / xhs_local / toutiao_local
  *     weibo_official / weibo_local / weibo_repost_local
  *     wechat_sy / wechat_video_sy
- *     账号历史（AccountHistoryProvider）：toutiao_account_history / xhs_account_history
+ *     尚亿通用代理（TikHub via /api/v1/common/）：
+ *       douyin_sy / xhs_sy / kuaishou_sy / bilibili_sy / zhihu_sy
+ *       *_sy_account_history / *_sy_user_info（含 wechat / wechat_video）
+ *     账号历史（AccountHistoryProvider）：toutiao_account_history / xhs_account_history + 上列 Sy
  *   写错会导致该供应商"Bean 未找到"而被静默跳过。
+ *   注：启动时 SupplierRegistrySyncService 也会按 @ProviderMeta 自动补齐缺失供应商。
  */
 
 // ============================================================================
@@ -118,6 +122,7 @@ const FEATURE_CONFIGS = [
       // flow_effect=THROTTLE_QUEUE：自动翻页续采间隔密集（页间仅秒级），REJECT 会立即失败并计入
       // 熔断统计形成恶性循环；排队等令牌（最多 30s）与其它本地爬虫供应商的惯例一致
       { provider_key: 'bilibili_local', name: 'B站-本地爬虫', rate_per_second: 1.0, max_retry: 3, priority: 20, is_healthy: true, max_concurrency: 2, timeout_ms: 20000, flow_effect: 'THROTTLE_QUEUE', max_queue_wait_ms: 30000, capabilities: ['COMMENT','SUB_COMMENT','CURSOR_PAGING','LOGIN_STATE','SYNC_SUPPORTED'] },
+      { provider_key: 'bilibili_sy', name: 'B站-尚亿通用接口', rate_per_second: 1.0, max_retry: 2, priority: 40, is_healthy: true, max_concurrency: 4, timeout_ms: 15000, capabilities: ['COMMENT','SUB_COMMENT','CURSOR_PAGING','SYNC_SUPPORTED'] },
     ],
   },
   {
@@ -130,6 +135,7 @@ const FEATURE_CONFIGS = [
       // a_bogus 为纯算实现（core/provider/douyin/sign），无需浏览器；翻页在供应商内按 page→cursor 换算
       // THROTTLE_QUEUE：自动翻页页间密集，REJECT 会立即失败并计入熔断形成恶性循环（与微博/B站本地一致）
       { provider_key: 'douyin_local', name: '抖音-本地爬虫', rate_per_second: 0.5, max_retry: 3, priority: 20, is_healthy: true, max_concurrency: 2, timeout_ms: 20000, flow_effect: 'THROTTLE_QUEUE', max_queue_wait_ms: 30000, capabilities: ['COMMENT','SUB_COMMENT','PAGE_PAGING','LOGIN_STATE','PROXY','SYNC_SUPPORTED'] },
+      { provider_key: 'douyin_sy', name: '抖音-尚亿通用接口', rate_per_second: 1.0, max_retry: 2, priority: 40, is_healthy: true, max_concurrency: 4, timeout_ms: 15000, capabilities: ['COMMENT','SUB_COMMENT','PAGE_PAGING','SYNC_SUPPORTED'] },
     ],
   },
   {
@@ -139,6 +145,7 @@ const FEATURE_CONFIGS = [
     providers: [
       // 中科天玑渠道；游标分页与小红书一致（/kuaishou、/reply/kuaishou）
       { provider_key: 'kuaishou_golaxy', name: '快手-中科天玑接口', rate_per_second: 1.0, max_retry: 3, priority: 10, is_healthy: true, max_concurrency: 4, timeout_ms: 15000, capabilities: ['COMMENT','SUB_COMMENT','CURSOR_PAGING','SYNC_SUPPORTED'] },
+      { provider_key: 'kuaishou_sy', name: '快手-尚亿通用接口', rate_per_second: 1.0, max_retry: 2, priority: 40, is_healthy: true, max_concurrency: 4, timeout_ms: 15000, capabilities: ['COMMENT','SUB_COMMENT','CURSOR_PAGING','SYNC_SUPPORTED'] },
     ],
   },
   {
@@ -151,6 +158,7 @@ const FEATURE_CONFIGS = [
       // 数据类接口（user_posted）必须 XYW_；评论 page 两种都可用，默认也走 XYW_ 对齐新版
       // THROTTLE_QUEUE：自动翻页页间密集，REJECT 会立即失败并计入熔断（与抖音/微博/B站本地一致）
       { provider_key: 'xhs_local', name: '小红书-本地爬虫', rate_per_second: 0.5, max_retry: 3, priority: 20, is_healthy: true, max_concurrency: 2, timeout_ms: 20000, flow_effect: 'THROTTLE_QUEUE', max_queue_wait_ms: 30000, capabilities: ['COMMENT','CURSOR_PAGING','LOGIN_STATE','PROXY','SYNC_SUPPORTED'] },
+      { provider_key: 'xhs_sy', name: '小红书-尚亿通用接口', rate_per_second: 1.0, max_retry: 2, priority: 40, is_healthy: true, max_concurrency: 4, timeout_ms: 15000, capabilities: ['COMMENT','SUB_COMMENT','CURSOR_PAGING','SYNC_SUPPORTED'] },
     ],
   },
   {
@@ -160,6 +168,7 @@ const FEATURE_CONFIGS = [
     providers: [
       // user_posted 需要 xsec_token（用户主页链接 query）+ cookie；翻页 cursor 为 opaque 字符串
       { provider_key: 'xhs_account_history', name: '小红书-账号历史', rate_per_second: 0.5, max_retry: 3, priority: 10, is_healthy: true, max_concurrency: 2, timeout_ms: 20000, flow_effect: 'THROTTLE_QUEUE', max_queue_wait_ms: 30000, capabilities: ['CURSOR_PAGING','LOGIN_STATE','PROXY','SYNC_SUPPORTED'] },
+      { provider_key: 'xhs_sy_account_history', name: '小红书-尚亿账号历史', rate_per_second: 1.0, max_retry: 2, priority: 40, is_healthy: true, max_concurrency: 4, timeout_ms: 15000, capabilities: ['CURSOR_PAGING','SYNC_SUPPORTED'] },
     ],
   },
   {
@@ -176,6 +185,119 @@ const FEATURE_CONFIGS = [
     feature_name: '今日头条账号历史',
     providers: [
       { provider_key: 'toutiao_account_history', name: '今日头条-账号历史', rate_per_second: 0.3, max_retry: 3, priority: 10, is_healthy: true, max_concurrency: 2, timeout_ms: 20000, flow_effect: 'THROTTLE_QUEUE', max_queue_wait_ms: 30000, capabilities: ['PAGE_PAGING','PROXY'] },
+    ],
+  },
+  // ── 尚亿通用代理：账号历史 / 用户信息 / 知乎评论 ──────────────────────────
+  {
+    platform_code: 'zhihu',
+    feature_code: 'comment',
+    feature_name: '知乎评论采集',
+    providers: [
+      { provider_key: 'zhihu_sy', name: '知乎-尚亿通用接口', rate_per_second: 1.0, max_retry: 2, priority: 40, is_healthy: true, max_concurrency: 4, timeout_ms: 15000, capabilities: ['COMMENT','SUB_COMMENT','CURSOR_PAGING','SYNC_SUPPORTED'] },
+    ],
+  },
+  {
+    platform_code: 'douyin',
+    feature_code: 'account_history',
+    feature_name: '抖音账号历史',
+    providers: [
+      { provider_key: 'douyin_sy_account_history', name: '抖音-尚亿账号历史', rate_per_second: 1.0, max_retry: 2, priority: 40, is_healthy: true, max_concurrency: 4, timeout_ms: 15000, capabilities: ['CURSOR_PAGING','SYNC_SUPPORTED'] },
+    ],
+  },
+  {
+    platform_code: 'kuaishou',
+    feature_code: 'account_history',
+    feature_name: '快手账号历史',
+    providers: [
+      { provider_key: 'kuaishou_sy_account_history', name: '快手-尚亿账号历史', rate_per_second: 1.0, max_retry: 2, priority: 40, is_healthy: true, max_concurrency: 4, timeout_ms: 15000, capabilities: ['CURSOR_PAGING','SYNC_SUPPORTED'] },
+    ],
+  },
+  {
+    platform_code: 'bilibili',
+    feature_code: 'account_history',
+    feature_name: 'B站账号历史',
+    providers: [
+      { provider_key: 'bilibili_sy_account_history', name: 'B站-尚亿账号历史', rate_per_second: 1.0, max_retry: 2, priority: 40, is_healthy: true, max_concurrency: 4, timeout_ms: 15000, capabilities: ['PAGE_PAGING','SYNC_SUPPORTED'] },
+    ],
+  },
+  {
+    platform_code: 'zhihu',
+    feature_code: 'account_history',
+    feature_name: '知乎账号历史',
+    providers: [
+      { provider_key: 'zhihu_sy_account_history', name: '知乎-尚亿账号历史', rate_per_second: 1.0, max_retry: 2, priority: 40, is_healthy: true, max_concurrency: 4, timeout_ms: 15000, capabilities: ['CURSOR_PAGING','SYNC_SUPPORTED'] },
+    ],
+  },
+  {
+    platform_code: 'wechat',
+    feature_code: 'account_history',
+    feature_name: '公众号账号历史',
+    providers: [
+      { provider_key: 'wechat_sy_account_history', name: '公众号-尚亿账号历史', rate_per_second: 0.5, max_retry: 2, priority: 40, is_healthy: true, max_concurrency: 2, timeout_ms: 20000, capabilities: ['CURSOR_PAGING','SYNC_SUPPORTED'] },
+    ],
+  },
+  {
+    platform_code: 'wechat_video',
+    feature_code: 'account_history',
+    feature_name: '视频号账号历史',
+    providers: [
+      { provider_key: 'wechat_video_sy_account_history', name: '视频号-尚亿账号历史', rate_per_second: 0.5, max_retry: 2, priority: 40, is_healthy: true, max_concurrency: 2, timeout_ms: 35000, capabilities: ['CURSOR_PAGING','SYNC_SUPPORTED'] },
+    ],
+  },
+  {
+    platform_code: 'douyin',
+    feature_code: 'user_info',
+    feature_name: '抖音用户信息',
+    providers: [
+      { provider_key: 'douyin_sy_user_info', name: '抖音-尚亿用户信息', rate_per_second: 1.0, max_retry: 2, priority: 40, is_healthy: true, max_concurrency: 4, timeout_ms: 15000, capabilities: ['SYNC_SUPPORTED'] },
+    ],
+  },
+  {
+    platform_code: 'xhs',
+    feature_code: 'user_info',
+    feature_name: '小红书用户信息',
+    providers: [
+      { provider_key: 'xhs_sy_user_info', name: '小红书-尚亿用户信息', rate_per_second: 1.0, max_retry: 2, priority: 40, is_healthy: true, max_concurrency: 4, timeout_ms: 15000, capabilities: ['SYNC_SUPPORTED'] },
+    ],
+  },
+  {
+    platform_code: 'kuaishou',
+    feature_code: 'user_info',
+    feature_name: '快手用户信息',
+    providers: [
+      { provider_key: 'kuaishou_sy_user_info', name: '快手-尚亿用户信息', rate_per_second: 1.0, max_retry: 2, priority: 40, is_healthy: true, max_concurrency: 4, timeout_ms: 15000, capabilities: ['SYNC_SUPPORTED'] },
+    ],
+  },
+  {
+    platform_code: 'bilibili',
+    feature_code: 'user_info',
+    feature_name: 'B站用户信息',
+    providers: [
+      { provider_key: 'bilibili_sy_user_info', name: 'B站-尚亿用户信息', rate_per_second: 1.0, max_retry: 2, priority: 40, is_healthy: true, max_concurrency: 4, timeout_ms: 15000, capabilities: ['SYNC_SUPPORTED'] },
+    ],
+  },
+  {
+    platform_code: 'zhihu',
+    feature_code: 'user_info',
+    feature_name: '知乎用户信息',
+    providers: [
+      { provider_key: 'zhihu_sy_user_info', name: '知乎-尚亿用户信息', rate_per_second: 1.0, max_retry: 2, priority: 40, is_healthy: true, max_concurrency: 4, timeout_ms: 15000, capabilities: ['SYNC_SUPPORTED'] },
+    ],
+  },
+  {
+    platform_code: 'wechat',
+    feature_code: 'user_info',
+    feature_name: '公众号用户信息',
+    providers: [
+      { provider_key: 'wechat_sy_user_info', name: '公众号-尚亿用户信息', rate_per_second: 0.5, max_retry: 2, priority: 40, is_healthy: true, max_concurrency: 2, timeout_ms: 20000, capabilities: ['SYNC_SUPPORTED'] },
+    ],
+  },
+  {
+    platform_code: 'wechat_video',
+    feature_code: 'user_info',
+    feature_name: '视频号用户信息',
+    providers: [
+      { provider_key: 'wechat_video_sy_user_info', name: '视频号-尚亿用户信息', rate_per_second: 0.5, max_retry: 2, priority: 40, is_healthy: true, max_concurrency: 2, timeout_ms: 35000, capabilities: ['SYNC_SUPPORTED'] },
     ],
   },
   {
@@ -549,6 +671,10 @@ try {
   // 首次执行时该索引不存在，属正常
 }
 
+// —— 用户信息结果集合 user_info ——
+await db.user_info.createIndex({ task_id: 1, insert_time: -1 }, { name: 'idx_task_insert' });
+await db.user_info.createIndex({ task_id: 1, user_id: 1 }, { name: 'idx_task_user' });
+
 // —— 系统运行参数配置 system_config（_id 即配置键）——
 // DB 值覆盖 application.properties 的同名默认，Caffeine 缓存 60s；
 // 用 $setOnInsert 播种：只在键不存在时写入，人工改过的值不会被本脚本重置。
@@ -621,6 +747,7 @@ print('supplier_state          = ' + (await db.supplier_state.countDocuments()))
 print('master_task             = ' + (await db.master_task.countDocuments()));
 print('sub_task                = ' + (await db.sub_task.countDocuments()));
 print('comment                 = ' + (await db.comment.countDocuments()));
+print('user_info               = ' + (await db.user_info.countDocuments()));
 print('初始化完成。');
 
 // ============================================================================

@@ -77,6 +77,8 @@ public final class LinkPlatformRouter {
     /** 含 short-video / fw/photo（短链展开后的 chenzhongtech 落地页）。 */
     private static final Predicate<String> KUAISHOU_URL = PlatformUrlIds::isKuaishouContentUrl;
 
+    private static final Predicate<String> ZHIHU_URL = url -> url.contains("zhihu.com");
+
     // ── 社区类平台（auto-task-web 同款规则，顺序敏感：更具体的放前面） ──────
 
     private static final Pattern HONOR_TID_PATTERN =
@@ -133,6 +135,7 @@ public final class LinkPlatformRouter {
             rule("抖音", "douyin", "comment", DOUYIN_URL),
             rule("快手", "kuaishou", "comment", KUAISHOU_URL),
             rule("今日头条", "toutiao", "comment", TOUTIAO_URL),
+            rule("知乎", "zhihu", "comment", ZHIHU_URL),
             // 微博：平台内存在 local（weibo_local，依赖 cookie）与 golaxy（weibo_official）双供应商
             new RouteRule("微博", "weibo", "comment", WEIBO_ANY_URL,
                     Set.of(Capability.LOGIN_STATE), Set.of(),  // 有 cookie → 走本地采集

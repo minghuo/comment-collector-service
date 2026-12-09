@@ -7,11 +7,14 @@ import com.sysj.collector.domain.document.TaskStatuses;
 import com.sysj.collector.domain.service.SystemConfigService;
 import com.sysj.collector.metrics.TaskMetrics;
 import com.sysj.collector.core.provider.support.AccountHistoryKeys;
+import com.sysj.collector.core.provider.support.UserInfoKeys;
 import com.sysj.collector.model.AccountHistoryCollectRequest;
 import com.sysj.collector.model.AccountHistoryCollectResult;
 import com.sysj.collector.model.CommentCollectRequest;
 import com.sysj.collector.model.CommentCollectResult;
 import com.sysj.collector.model.QueuedTask;
+import com.sysj.collector.model.UserInfoCollectRequest;
+import com.sysj.collector.model.UserInfoCollectResult;
 import com.sysj.collector.exception.QueueFullException;
 import jakarta.annotation.PostConstruct;
 import jakarta.annotation.PreDestroy;
@@ -92,6 +95,7 @@ public class AsyncTaskConsumer {
     private final RedisTaskStream taskStream;
     private final CommentCollectionFacade facade;
     private final AccountHistoryFacade accountHistoryFacade;
+    private final UserInfoFacade userInfoFacade;
     private final TaskResultListener taskResultListener;
     private final SubTaskDao subTaskDao;
     private final TaskMetrics taskMetrics;
@@ -105,6 +109,7 @@ public class AsyncTaskConsumer {
     public AsyncTaskConsumer(RedisTaskStream taskStream,
                              CommentCollectionFacade facade,
                              AccountHistoryFacade accountHistoryFacade,
+                             UserInfoFacade userInfoFacade,
                              TaskResultListener taskResultListener,
                              SubTaskDao subTaskDao,
                              TaskMetrics taskMetrics,
@@ -113,6 +118,7 @@ public class AsyncTaskConsumer {
         this.taskStream = taskStream;
         this.facade = facade;
         this.accountHistoryFacade = accountHistoryFacade;
+        this.userInfoFacade = userInfoFacade;
         this.taskResultListener = taskResultListener;
         this.subTaskDao = subTaskDao;
         this.taskMetrics = taskMetrics;
@@ -332,6 +338,10 @@ public class AsyncTaskConsumer {
             executeAccountHistoryAndReport(request);
             return;
         }
+        if (UserInfoKeys.isUserInfo(request.getFeatureCode())) {
+            executeUserInfoAndReport(request);
+            return;
+        }
         CommentCollectResult result = null;
         Throwable error = null;
         try {
@@ -365,6 +375,25 @@ public class AsyncTaskConsumer {
                     request.getSubTaskId(), request.getFeatureCode(), e.getMessage(), e);
         }
         CommentCollectResult result = historyResult == null ? null : historyResult.toCommentCollectResult();
+        taskResultListener.onSubTaskOutcome(request, result, error);
+        if (result != null && result.isSuccess()) {
+            taskMetrics.recordTaskCompleted();
+        } else {
+            taskMetrics.recordTaskFailed();
+        }
+    }
+
+    private void executeUserInfoAndReport(CommentCollectRequest request) throws Exception {
+        UserInfoCollectResult infoResult = null;
+        Throwable error = null;
+        try {
+            infoResult = userInfoFacade.doCollect(UserInfoCollectRequest.from(request));
+        } catch (Exception e) {
+            error = e;
+            log.error("异步用户信息采集执行异常: subTaskId={} feature={} error={}",
+                    request.getSubTaskId(), request.getFeatureCode(), e.getMessage(), e);
+        }
+        CommentCollectResult result = infoResult == null ? null : infoResult.toCommentCollectResult();
         taskResultListener.onSubTaskOutcome(request, result, error);
         if (result != null && result.isSuccess()) {
             taskMetrics.recordTaskCompleted();

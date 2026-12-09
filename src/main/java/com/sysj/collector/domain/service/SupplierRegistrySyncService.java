@@ -4,6 +4,7 @@ import com.sysj.collector.core.provider.AccountHistoryProvider;
 import com.sysj.collector.core.provider.CommentProvider;
 import com.sysj.collector.core.provider.ProviderCapability;
 import com.sysj.collector.core.provider.ProviderMeta;
+import com.sysj.collector.core.provider.UserInfoProvider;
 import com.sysj.collector.domain.dao.PlatformFeatureConfigDao;
 import com.sysj.collector.domain.dao.SupplierStateDao;
 import com.sysj.collector.domain.dao.UserTierConfigDao;
@@ -66,19 +67,23 @@ public class SupplierRegistrySyncService {
      * 否则新增平台账号历史后仍要手工往库里补配置。
      */
     private final List<AccountHistoryProvider> accountHistoryProviders;
+    /** 用户信息供应商（独立契约，{@code feature=user_info}）。 */
+    private final List<UserInfoProvider> userInfoProviders;
 
     public SupplierRegistrySyncService(PlatformFeatureConfigDao featureConfigDao,
                                        SupplierStateDao supplierStateDao,
                                        UserTierConfigDao userTierConfigDao,
                                        ProviderConfigService configService,
                                        List<CommentProvider> codeProviders,
-                                       List<AccountHistoryProvider> accountHistoryProviders) {
+                                       List<AccountHistoryProvider> accountHistoryProviders,
+                                       List<UserInfoProvider> userInfoProviders) {
         this.featureConfigDao = featureConfigDao;
         this.supplierStateDao = supplierStateDao;
         this.userTierConfigDao = userTierConfigDao;
         this.configService = configService;
         this.codeProviders = codeProviders == null ? List.of() : codeProviders;
         this.accountHistoryProviders = accountHistoryProviders == null ? List.of() : accountHistoryProviders;
+        this.userInfoProviders = userInfoProviders == null ? List.of() : userInfoProviders;
     }
 
     /** 同步结果报告。 */
@@ -176,6 +181,9 @@ public class SupplierRegistrySyncService {
             registerOne(provider, provider.providerKey(), counters);
         }
         for (AccountHistoryProvider provider : accountHistoryProviders) {
+            registerOne(provider, provider.providerKey(), counters);
+        }
+        for (UserInfoProvider provider : userInfoProviders) {
             registerOne(provider, provider.providerKey(), counters);
         }
         return counters;

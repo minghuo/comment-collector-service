@@ -71,6 +71,8 @@ class LinkPlatformRouterTest {
         assertRoute("kuaishou",
                 "https://v.m.chenzhongtech.com/fw/photo/3x3yh3yqj24ivhc?photoId=3x3yh3yqj24ivhc", false);
         assertRoute("wechat", "https://mp.weixin.qq.com/s/AbC-123xyz", true);
+        assertRoute("zhihu", "https://www.zhihu.com/question/123456/answer/987654321", false);
+        assertRoute("zhihu", "https://zhuanlan.zhihu.com/p/123456789", true);
     }
 
     @Test

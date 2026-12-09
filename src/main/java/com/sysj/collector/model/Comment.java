@@ -659,6 +659,107 @@ public class Comment {
     }
 
     /**
+     * 快手 App 评论（TikHub {@code fetch_video_comment} / {@code fetch_video_sub_comments}）。
+     */
+    public static Comment buildFromKuaishouSy(String dataStr, String photoId, String parentCommentId) {
+        Long timeLong = CommonTools.stringToLong(firstNonBlank(dataStr,
+                "$.timestamp", "$.time", "$.create_time", "$.created"));
+        if (timeLong != null && timeLong > 0 && timeLong < 1_000_000_000_000L) {
+            timeLong = timeLong * 1000L;
+        }
+        Map<String, Object> extra = new HashMap<>();
+        extra.put("photo_id", photoId);
+        return Comment.builder()
+                .commentId(firstNonBlank(dataStr, "$.comment_id", "$.commentId", "$.id", "$.cid"))
+                .parentCommentId(StringUtils.isNotBlank(parentCommentId) ? parentCommentId
+                        : firstNonBlank(dataStr, "$.reply_to", "$.root_comment_id", "$.rootCommentId"))
+                .mid(photoId)
+                .uid(firstNonBlank(dataStr, "$.author_id", "$.authorId", "$.user_id", "$.userId",
+                        "$.user.id", "$.author.id"))
+                .userName(firstNonBlank(dataStr, "$.author_name", "$.authorName", "$.user_name",
+                        "$.userName", "$.user.user_name"))
+                .text(firstNonBlank(dataStr, "$.content", "$.text", "$.comment_content"))
+                .time(timeLong != null && timeLong > 0 ? TimeParser.dateFormatString(new Date(timeLong)) : null)
+                .likeCount(CommonTools.stringToInteger(firstNonBlank(dataStr,
+                        "$.likedCount", "$.like_count", "$.likeCount", "$.digg_count")))
+                .replyCount(CommonTools.stringToInteger(firstNonBlank(dataStr,
+                        "$.subCommentCount", "$.sub_comment_count", "$.reply_count")))
+                .extra(extra)
+                .insertTime(System.currentTimeMillis())
+                .build();
+    }
+
+    /**
+     * 知乎 Web 评论（TikHub {@code fetch_comment_v5} / {@code fetch_sub_comment_v5}）。
+     */
+    public static Comment buildFromZhihu(String dataStr, String answerId, String parentCommentId) {
+        Long timeLong = CommonTools.stringToLong(firstNonBlank(dataStr,
+                "$.created_time", "$.created", "$.createdTime"));
+        if (timeLong != null && timeLong > 0 && timeLong < 1_000_000_000_000L) {
+            timeLong = timeLong * 1000L;
+        }
+        Map<String, Object> extra = new HashMap<>();
+        extra.put("answer_id", answerId);
+        return Comment.builder()
+                .commentId(firstNonBlank(dataStr, "$.id", "$.comment_id"))
+                .parentCommentId(StringUtils.isNotBlank(parentCommentId) ? parentCommentId
+                        : firstNonBlank(dataStr, "$.reply_comment_id", "$.reply_to_author.id"))
+                .mid(answerId)
+                .uid(firstNonBlank(dataStr, "$.author.id", "$.author.member_id", "$.author.url_token"))
+                .userName(firstNonBlank(dataStr, "$.author.name", "$.author.fullname"))
+                .text(firstNonBlank(dataStr, "$.content", "$.text"))
+                .time(timeLong != null && timeLong > 0 ? TimeParser.dateFormatString(new Date(timeLong)) : null)
+                .likeCount(CommonTools.stringToInteger(firstNonBlank(dataStr,
+                        "$.like_count", "$.liked_count", "$.vote_count")))
+                .replyCount(CommonTools.stringToInteger(firstNonBlank(dataStr,
+                        "$.child_comment_count", "$.child_comments_count", "$.reply_count")))
+                .extra(extra)
+                .insertTime(System.currentTimeMillis())
+                .build();
+    }
+
+    /**
+     * 小红书 App V2 评论（TikHub {@code get_note_comments}）。字段与 Web 略有差异，多路径回退。
+     */
+    public static Comment buildFromXhsSy(String dataStr, String noteId, String parentCommentId) {
+        Long timeLong = CommonTools.stringToLong(firstNonBlank(dataStr,
+                "$.create_time", "$.time", "$.timestamp"));
+        // App 偶发秒、Web 多为毫秒
+        if (timeLong != null && timeLong > 0 && timeLong < 1_000_000_000_000L) {
+            timeLong = timeLong * 1000L;
+        }
+        Map<String, Object> extra = new HashMap<>();
+        extra.put("note_id", noteId);
+        return Comment.builder()
+                .commentId(firstNonBlank(dataStr, "$.id", "$.comment_id", "$.commentId"))
+                .parentCommentId(StringUtils.isNotBlank(parentCommentId) ? parentCommentId
+                        : firstNonBlank(dataStr, "$.target_comment.id", "$.target_comment_id"))
+                .mid(noteId)
+                .uid(firstNonBlank(dataStr, "$.user_info.user_id", "$.user.user_id", "$.user_id"))
+                .userName(firstNonBlank(dataStr, "$.user_info.nickname", "$.user.nickname", "$.nickname"))
+                .text(firstNonBlank(dataStr, "$.content", "$.text"))
+                .time(timeLong != null && timeLong > 0 ? TimeParser.dateFormatString(new Date(timeLong)) : null)
+                .likeCount(CommonTools.stringToInteger(firstNonBlank(dataStr,
+                        "$.like_count", "$.liked_count", "$.likeCount")))
+                .replyCount(CommonTools.stringToInteger(firstNonBlank(dataStr,
+                        "$.sub_comment_count", "$.sub_comment_count_str", "$.subCommentCount")))
+                .ipLocation(firstNonBlank(dataStr, "$.ip_location", "$.ip_label"))
+                .extra(extra)
+                .insertTime(System.currentTimeMillis())
+                .build();
+    }
+
+    private static String firstNonBlank(String json, String... paths) {
+        for (String path : paths) {
+            String v = CommonParser.getJsonPathOne(json, path);
+            if (StringUtils.isNotBlank(v) && !"null".equalsIgnoreCase(v)) {
+                return v;
+            }
+        }
+        return null;
+    }
+
+    /**
      * 从今日头条评论接口返回的单条 JSON 构建 Comment。
      *
      * <p>字段映射与 auto-task-web 的 {@code TtComment.build} 一致。
