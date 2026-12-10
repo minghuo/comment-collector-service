@@ -1,6 +1,7 @@
 package com.sysj.collector.controller;
 
 import com.sysj.collector.config.ApiKeyAuthenticator;
+import com.sysj.collector.config.TaskOwnerBinder;
 import com.sysj.collector.core.provider.support.AccountHistoryKeys;
 import com.sysj.collector.domain.dao.AccountHistoryDao;
 import com.sysj.collector.domain.dao.MasterTaskDao;
@@ -75,6 +76,8 @@ public class AccountHistoryController {
     /** 凭据注册表：归属校验需要把 API-Key 映射为调用方身份。 */
     private final ApiKeyAuthenticator apiKeyAuthenticator;
 
+    private final TaskOwnerBinder taskOwnerBinder;
+
     /** 任务归属校验开关，缺省关闭 = 保持内网直连的既有行为。 */
     @Value("${collector.auth.task-isolation-enabled:false}")
     private boolean taskIsolationEnabled;
@@ -115,17 +118,19 @@ public class AccountHistoryController {
     @PostMapping("/tasks")
     @Operation(summary = "创建账号历史异步任务",
             description = "复用主/子任务与队列；requestParams 放 accountId、maxCount 等账号维度参数")
-    public ResponseEntity<Map<String, Object>> createTask(@RequestBody TaskSubmitRequest request) {
+    public ResponseEntity<Map<String, Object>> createTask(@RequestBody TaskSubmitRequest request,
+                                                          HttpServletRequest httpRequest) {
         List<String> links = request.getLinks();
         if (links == null || links.isEmpty()) {
             return ResponseEntity.badRequest().body(Map.of("success", false, "error", "links不能为空"));
         }
+        String userId = taskOwnerBinder.bind(request.getUserId(), httpRequest);
         String platform = StringUtils.isBlank(request.getPlatform()) ? DEFAULT_PLATFORM : request.getPlatform();
         log.info("创建账号历史任务: userId={} platform={} links={}",
-                request.getUserId(), platform, links.size());
+                userId, platform, links.size());
 
         MasterTask masterTask = taskManagementService.createMasterTask(TaskCreateCommand.builder()
-                .userId(request.getUserId())
+                .userId(userId)
                 .userTierCode(request.getUserTierCode())
                 .platformCode(platform)
                 .featureCode(AccountHistoryKeys.FEATURE_CODE)

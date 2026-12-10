@@ -92,9 +92,13 @@ public class AsyncTaskConsumer {
     /** 上次真正执行接管扫描的时刻（毫秒），用于动态间隔判定。 */
     private final AtomicLong lastClaimSweepAt = new AtomicLong(0);
 
-    /** 处理期心跳间隔（毫秒）：刷新 Mongo updateTime + 自 XCLAIM 续租，防止被误接管。 */
+    /** 处理期心跳间隔（毫秒）：续租 Mongo lease + 自 XCLAIM 重置 idle。 */
     @Value("${collector.queue.processing-heartbeat-ms:30000}")
     private long processingHeartbeatMs;
+
+    /** 执行租约 TTL（毫秒）；心跳周期应明显小于该值。 */
+    @Value("${collector.queue.execution-lease-ms:120000}")
+    private long executionLeaseMs;
 
     private final RedisTaskStream taskStream;
     private final CommentCollectionFacade facade;
@@ -326,8 +330,19 @@ public class AsyncTaskConsumer {
                 return;
             }
 
-            // 执行 + 回写（处理期心跳：刷新 Mongo updateTime + 自 XCLAIM 续租）
-            runWithHeartbeat(request.getSubTaskId(), tier, id, () -> executeAndReport(request));
+            // fencing：夺取执行租约，抬高 leaseToken；旧持有者终态/续租全部失败
+            long leaseTtl = Math.max(processingHeartbeatMs * 3, executionLeaseMs);
+            long fence = subTaskDao.stealLease(request.getSubTaskId(), consumerName, leaseTtl);
+            if (fence < 0) {
+                log.debug("夺取租约失败（已终态），确认跳过: subTaskId={}", request.getSubTaskId());
+                taskStream.ackAndDelete(tier, id);
+                return;
+            }
+            request.setLeaseToken(fence);
+            request.setLeaseOwner(consumerName);
+
+            // 执行 + 回写（处理期心跳：续租 + 自 XCLAIM 重置 idle）
+            runWithHeartbeat(request.getSubTaskId(), fence, tier, id, () -> executeAndReport(request));
             taskStream.ackAndDelete(tier, id);
         } catch (Exception e) {
             // 不确认：留 PEL，等 XCLAIM（claim-min-idle-ms 后）或下次 pending 清扫重投
@@ -339,11 +354,13 @@ public class AsyncTaskConsumer {
     }
 
     /**
-     * 在执行期间周期性心跳，避免长任务被陈旧 RUNNING 对账或 XCLAIM 误接管。
+     * 在执行期间周期性续租：Mongo leaseToken 匹配才延长；并自 XCLAIM 重置 Stream idle。
+     * 续租失败（租约被 steal）时停止心跳，终态写入会因 fencing 失败而丢弃。
      */
-    private void runWithHeartbeat(String subTaskId, String tier, RecordId recordId, HeartbeatWork work)
-            throws Exception {
+    private void runWithHeartbeat(String subTaskId, long leaseToken, String tier, RecordId recordId,
+                                  HeartbeatWork work) throws Exception {
         java.util.concurrent.atomic.AtomicBoolean alive = new java.util.concurrent.atomic.AtomicBoolean(true);
+        long leaseTtl = Math.max(processingHeartbeatMs * 3, executionLeaseMs);
         java.util.concurrent.Future<?> heartbeat = heartbeatExecutor.submit(() -> {
             while (alive.get() && running) {
                 try {
@@ -356,7 +373,11 @@ public class AsyncTaskConsumer {
                     return;
                 }
                 try {
-                    subTaskDao.touchRunning(subTaskId);
+                    if (!subTaskDao.renewLease(subTaskId, consumerName, leaseToken, leaseTtl)) {
+                        log.warn("执行租约续租失败（可能已被接管）: subTaskId={} token={}",
+                                subTaskId, leaseToken);
+                        return;
+                    }
                     // minIdle=0：把自己名下条目再 claim 一次，重置 idle，防止他实例 XCLAIM
                     taskStream.claim(tier, consumerName, 0L, List.of(recordId));
                 } catch (Exception e) {

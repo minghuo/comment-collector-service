@@ -86,4 +86,13 @@ public class CommentCollectRequest implements PipelineRequest {
 
     /** 扩展参数（游标、页码、关键词等） */
     private Map<String, String> extra;
+
+    /**
+     * 执行租约代数（fencing）；由消费者 stealLease 后填入，终态回写必须匹配。
+     * 同步即时路径可空。
+     */
+    private Long leaseToken;
+
+    /** 执行租约持有者（消费者名）；与 {@link #leaseToken} 成对。 */
+    private String leaseOwner;
 }

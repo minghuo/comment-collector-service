@@ -72,18 +72,27 @@ public class TotalLinksReconciler {
             if (actual == recorded) {
                 continue;
             }
-            // CAS：仅当库中仍是扫描时读到的 recorded 才覆盖，避免盖掉并发 inc
-            Query query = new Query(Criteria.where("id").is(master.getId())
-                    .and("status").is(TaskStatuses.MASTER_ACTIVE)
-                    .and("totalLinks").is(recorded));
-            Update update = new Update()
-                    .set("totalLinks", (int) actual)
-                    .set("updateTime", Instant.now());
-            var result = mongoTemplate.updateFirst(query, update, MasterTask.class);
-            if (result.getModifiedCount() == 1) {
-                fixed++;
-                log.warn("主任务 totalLinks 对账修正: taskId={} {} → {}",
-                        master.getId(), recorded, actual);
+            // 用 $max 抬升或仅在 recorded 更大时 CAS 下调，避免与续采 raiseTotalLinksTo 交错虚高
+            if (actual > recorded) {
+                var raised = masterTaskDao.raiseTotalLinksTo(master.getId(), (int) actual);
+                if (raised.isPresent() && raised.get().getTotalLinks() == (int) actual) {
+                    fixed++;
+                    log.warn("主任务 totalLinks 对账抬升: taskId={} {} → {}",
+                            master.getId(), recorded, actual);
+                }
+            } else {
+                Query query = new Query(Criteria.where("id").is(master.getId())
+                        .and("status").is(TaskStatuses.MASTER_ACTIVE)
+                        .and("totalLinks").is(recorded));
+                Update update = new Update()
+                        .set("totalLinks", (int) actual)
+                        .set("updateTime", Instant.now());
+                var result = mongoTemplate.updateFirst(query, update, MasterTask.class);
+                if (result.getModifiedCount() == 1) {
+                    fixed++;
+                    log.warn("主任务 totalLinks 对账下调: taskId={} {} → {}",
+                            master.getId(), recorded, actual);
+                }
             }
         }
         if (fixed > 0) {

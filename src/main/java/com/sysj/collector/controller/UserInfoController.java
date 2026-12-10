@@ -1,5 +1,6 @@
 package com.sysj.collector.controller;
 
+import com.sysj.collector.config.TaskOwnerBinder;
 import com.sysj.collector.core.provider.support.UserInfoKeys;
 import com.sysj.collector.domain.dao.UserInfoDao;
 import com.sysj.collector.domain.document.UserInfoDoc;
@@ -11,6 +12,7 @@ import com.sysj.collector.model.UserInfoCollectRequest;
 import com.sysj.collector.model.UserInfoCollectResult;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.tags.Tag;
+import jakarta.servlet.http.HttpServletRequest;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.lang3.StringUtils;
@@ -40,6 +42,7 @@ public class UserInfoController {
     private final UserInfoFacade userInfoFacade;
     private final TaskManagementService taskManagementService;
     private final UserInfoDao userInfoDao;
+    private final TaskOwnerBinder taskOwnerBinder;
 
     @PostMapping("/collect")
     @Operation(summary = "同步采集用户信息")
@@ -54,7 +57,8 @@ public class UserInfoController {
 
     @PostMapping("/tasks")
     @Operation(summary = "异步创建用户信息采集任务")
-    public ResponseEntity<?> createTask(@RequestBody TaskSubmitRequest request) {
+    public ResponseEntity<?> createTask(@RequestBody TaskSubmitRequest request,
+                                        HttpServletRequest httpRequest) {
         if (StringUtils.isBlank(request.getPlatform())) {
             return ResponseEntity.badRequest().body(Map.of(
                     "success", false, "errorMessage", "platform 必填"));
@@ -64,8 +68,9 @@ public class UserInfoController {
             return ResponseEntity.badRequest().body(Map.of(
                     "success", false, "errorMessage", "links不能为空"));
         }
+        String userId = taskOwnerBinder.bind(request.getUserId(), httpRequest);
         var masterTask = taskManagementService.createMasterTask(TaskCreateCommand.builder()
-                .userId(request.getUserId())
+                .userId(userId)
                 .userTierCode(request.getUserTierCode())
                 .platformCode(request.getPlatform())
                 .featureCode(UserInfoKeys.FEATURE_CODE)

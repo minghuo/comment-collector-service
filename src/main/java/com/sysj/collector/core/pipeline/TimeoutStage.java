@@ -24,6 +24,7 @@ import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Supplier;
@@ -167,20 +168,30 @@ public class TimeoutStage implements ProviderInvocationStage {
                             + globalMaxThreads + "，available=" + permits.availablePermits() + "）");
         }
 
+        // 许可只释放一次：工作线程正常结束 / 提交被拒 / cancel 后确认从未进入 callable
+        AtomicBoolean released = new AtomicBoolean(false);
+        AtomicBoolean entered = new AtomicBoolean(false);
+        Runnable releaseOnce = () -> {
+            if (released.compareAndSet(false, true)) {
+                permits.release();
+            }
+        };
+
         ThreadPoolExecutor executor = poolFor(ctx.supplierKey(), ctx.maxConcurrency());
         Future<T> future;
         try {
             future = executor.submit(() -> {
+                entered.set(true);
                 globalActive.incrementAndGet();
                 try {
                     return next.get();
                 } finally {
                     globalActive.decrementAndGet();
-                    permits.release();
+                    releaseOnce.run();
                 }
             });
         } catch (RejectedExecutionException ree) {
-            permits.release();
+            releaseOnce.run();
             rejected.incrementAndGet();
             throw new ProviderInvocationException(ctx.providerKey(),
                     "供应商 [" + ctx.providerKey() + "] 调用被拒：供应商限时池已满（maxThreads="
@@ -192,15 +203,33 @@ public class TimeoutStage implements ProviderInvocationStage {
             return future.get(waitMs, TimeUnit.MILLISECONDS);
         } catch (TimeoutException te) {
             future.cancel(true);
+            reclaimIfNeverStarted(entered, releaseOnce);
             timedOut.incrementAndGet();
             throw ProviderTimeoutException.singleCall(ctx.providerKey(), waitMs);
         } catch (InterruptedException ie) {
             future.cancel(true);
+            reclaimIfNeverStarted(entered, releaseOnce);
             Thread.currentThread().interrupt();
             throw new ProviderInvocationException(ctx.providerKey(),
                     "供应商 [" + ctx.providerKey() + "] 调用被中断（服务正在停机或任务已取消）", ie);
         } catch (ExecutionException ee) {
+            // 工作线程已结束并在 finally 归还许可
             throw unwrap(ctx, ee);
+        }
+    }
+
+    /**
+     * cancel 后若 callable 从未进入（FutureTask 在 CANCELLED 状态下直接返回），
+     * 工作线程 finally 不会执行 → 这里补归还，避免全局许可永久泄漏。
+     */
+    private static void reclaimIfNeverStarted(AtomicBoolean entered, Runnable releaseOnce) {
+        if (!entered.get()) {
+            // 短暂让出，降低"刚进入 callable 尚未 set entered"的误判；误判时 CAS 双释放由 releaseOnce 防住，
+            // 最坏短暂超发 1，优于永久泄漏。
+            Thread.yield();
+            if (!entered.get()) {
+                releaseOnce.run();
+            }
         }
     }
 

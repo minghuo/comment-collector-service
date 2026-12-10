@@ -138,6 +138,20 @@ public class MasterTaskDao {
     }
 
     /**
+     * 将 {@code totalLinks} 抬到至少 {@code atLeast}（Mongo {@code $max}），避免续采
+     * 「先插子任务再 inc」与对账扫描交错导致重复 +1。
+     */
+    public Optional<MasterTask> raiseTotalLinksTo(String masterTaskId, int atLeast) {
+        Query query = new Query(Criteria.where("id").is(masterTaskId));
+        Update update = new Update()
+                .max("totalLinks", atLeast)
+                .set("updateTime", Instant.now());
+        MasterTask updated = mongoTemplate.findAndModify(
+                query, update, FindAndModifyOptions.options().returnNew(true), MasterTask.class);
+        return Optional.ofNullable(updated);
+    }
+
+    /**
      * 原子累加一个子任务的终态计数（替代"全量拉取子任务重算"的 O(N²) 收敛）。
      *
      * <p>每个子任务到达终态时恰好调用一次：{@code successLinks}/{@code failedLinks}

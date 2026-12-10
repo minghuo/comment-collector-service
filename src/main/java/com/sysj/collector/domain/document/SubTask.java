@@ -98,6 +98,18 @@ public class SubTask {
     private Instant updateTime;
 
     /**
+     * 执行租约持有者（消费者名）。配合 {@link #leaseToken} 实现 fencing：
+     * 他实例 XCLAIM 后 steal 会抬高 token，旧持有者的续租/终态写入全部失败。
+     */
+    private String leaseOwner;
+
+    /** 执行租约代数；每次 steal/acquire 递增。 */
+    private long leaseToken;
+
+    /** 租约过期时刻；心跳续租延长。过期后 orphan/其他消费者可合法接管。 */
+    private Instant leaseExpireAt;
+
+    /**
      * 获取有效优先级（基础优先级 + 等待提升）。
      */
     public int getEffectivePriority() {

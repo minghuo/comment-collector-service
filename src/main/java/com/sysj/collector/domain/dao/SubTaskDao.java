@@ -5,6 +5,7 @@ import com.sysj.collector.domain.document.TaskStatuses;
 import jakarta.annotation.Resource;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.data.domain.Sort;
+import org.springframework.data.mongodb.core.FindAndModifyOptions;
 import org.springframework.data.mongodb.core.MongoTemplate;
 import org.springframework.data.mongodb.core.query.Criteria;
 import org.springframework.data.mongodb.core.query.Query;
@@ -109,19 +110,74 @@ public class SubTaskDao {
      */
     public boolean markTerminalIfFirst(String subTaskId, String terminalStatus,
                                        String providerKey, String resultJson, String errorMessage) {
+        return markTerminalIfFirst(subTaskId, terminalStatus, providerKey, resultJson, errorMessage,
+                null, null);
+    }
+
+    /**
+     * 带 fencing 的终态写入：{@code leaseToken}/{@code leaseOwner} 非空时必须匹配，
+     * 否则说明租约已被他实例 steal，本次结果丢弃（防双写）。
+     */
+    public boolean markTerminalIfFirst(String subTaskId, String terminalStatus,
+                                       String providerKey, String resultJson, String errorMessage,
+                                       Long leaseToken, String leaseOwner) {
         Query query = new Query(Criteria.where("id").is(subTaskId)
                 .and("status").in(TaskStatuses.SUB_NON_TERMINAL));
+        if (leaseToken != null && leaseOwner != null && !leaseOwner.isBlank()) {
+            query.addCriteria(Criteria.where("leaseToken").is(leaseToken)
+                    .and("leaseOwner").is(leaseOwner));
+        }
         Update update = new Update()
                 .set("status", terminalStatus)
                 .set("errorMessage", errorMessage)
                 .set("completeTime", Instant.now())
-                .set("updateTime", Instant.now());
+                .set("updateTime", Instant.now())
+                .unset("leaseOwner")
+                .unset("leaseExpireAt");
         if (providerKey != null) {
             update.set("providerKey", providerKey);
         }
         if (resultJson != null) {
             update.set("result", resultJson);
         }
+        return mongoTemplate.updateFirst(query, update, SubTask.class).getModifiedCount() == 1;
+    }
+
+    /**
+     * 夺取执行租约（RV-004 fencing）：非终态子任务上递增 {@code leaseToken} 并写入持有者。
+     * 消费者在执行前调用；旧持有者的续租/终态会因 token 不匹配失败。
+     *
+     * @return 新 token；子任务已终态或不存在时返回 -1
+     */
+    public long stealLease(String subTaskId, String owner, long ttlMs) {
+        Instant expireAt = Instant.now().plusMillis(Math.max(5_000L, ttlMs));
+        Query query = new Query(Criteria.where("id").is(subTaskId)
+                .and("status").in(TaskStatuses.SUB_NON_TERMINAL));
+        Update update = new Update()
+                .set("leaseOwner", owner)
+                .inc("leaseToken", 1L)
+                .set("leaseExpireAt", expireAt)
+                .set("status", TaskStatuses.SUB_RUNNING)
+                .set("updateTime", Instant.now());
+        SubTask updated = mongoTemplate.findAndModify(query, update,
+                FindAndModifyOptions.options().returnNew(true), SubTask.class);
+        return updated == null ? -1L : updated.getLeaseToken();
+    }
+
+    /**
+     * 续租：仅当 owner+token 仍匹配且仍为 RUNNING 时延长过期时间。
+     *
+     * @return true = 续租成功（仍持有）
+     */
+    public boolean renewLease(String subTaskId, String owner, long leaseToken, long ttlMs) {
+        Instant expireAt = Instant.now().plusMillis(Math.max(5_000L, ttlMs));
+        Query query = new Query(Criteria.where("id").is(subTaskId)
+                .and("status").is(TaskStatuses.SUB_RUNNING)
+                .and("leaseOwner").is(owner)
+                .and("leaseToken").is(leaseToken));
+        Update update = new Update()
+                .set("leaseExpireAt", expireAt)
+                .set("updateTime", Instant.now());
         return mongoTemplate.updateFirst(query, update, SubTask.class).getModifiedCount() == 1;
     }
 
@@ -135,15 +191,27 @@ public class SubTaskDao {
      */
     public boolean markRetryingIfNotTerminal(String subTaskId, int retryCount, String errorMessage,
                                              Instant nextExecuteTime) {
+        return markRetryingIfNotTerminal(subTaskId, retryCount, errorMessage, nextExecuteTime, null, null);
+    }
+
+    /** 带 fencing 的 RETRYING 写入；租约不匹配则放弃（他实例已接管）。 */
+    public boolean markRetryingIfNotTerminal(String subTaskId, int retryCount, String errorMessage,
+                                             Instant nextExecuteTime, Long leaseToken, String leaseOwner) {
         Query query = new Query(Criteria.where("id").is(subTaskId)
                 .and("status").in(TaskStatuses.SUB_NON_TERMINAL));
+        if (leaseToken != null && leaseOwner != null && !leaseOwner.isBlank()) {
+            query.addCriteria(Criteria.where("leaseToken").is(leaseToken)
+                    .and("leaseOwner").is(leaseOwner));
+        }
         Update update = new Update()
                 .set("status", TaskStatuses.SUB_RETRYING)
                 .set("retryCount", retryCount)
                 .set("errorMessage", errorMessage)
                 .set("nextExecuteTime", nextExecuteTime)
                 .set("completeTime", null)
-                .set("updateTime", Instant.now());
+                .set("updateTime", Instant.now())
+                .unset("leaseOwner")
+                .unset("leaseExpireAt");
         return mongoTemplate.updateFirst(query, update, SubTask.class).getModifiedCount() == 1;
     }
 
@@ -215,28 +283,44 @@ public class SubTaskDao {
      * @return true = 本次实例接管成功；false = 仍在被其它实例推进或已终态
      */
     public boolean markRunningIfStale(String subTaskId, Instant staleBefore) {
+        Instant now = Instant.now();
+        Criteria staleByTime = Criteria.where("updateTime").lt(staleBefore);
+        Criteria leaseExpired = new Criteria().andOperator(
+                Criteria.where("leaseExpireAt").ne(null),
+                Criteria.where("leaseExpireAt").lt(now));
         Query query = new Query(Criteria.where("id").is(subTaskId)
                 .and("status").is(TaskStatuses.SUB_RUNNING)
-                .and("updateTime").lt(staleBefore));
+                .orOperator(staleByTime, leaseExpired));
         Update update = new Update()
                 .set("status", TaskStatuses.SUB_RUNNING)
                 .set("startTime", Instant.now())
                 .set("updateTime", Instant.now())
                 .set("retryCount", 0)
-                .set("nextExecuteTime", null);
+                .set("nextExecuteTime", null)
+                .unset("leaseOwner")
+                .unset("leaseExpireAt");
         return mongoTemplate.updateFirst(query, update, SubTask.class).getModifiedCount() == 1;
     }
 
     /**
-     * 查询陈旧 RUNNING 子任务（{@code updateTime < staleBefore}），供对账扫描接管。
+     * 查询可接管的陈旧 RUNNING：租约已过期，或无租约且 {@code updateTime} 陈旧。
      *
-     * <p>CAS 置 RUNNING 后进程崩溃、或入队异常补偿遗漏时，会留下无消息的 RUNNING 墓碑；
-     * 超过陈旧窗口后由对账任务交回 {@code TaskManagementService#submitSubTask} 重投。
+     * <p>有活跃 lease 的执行中任务由心跳续期，不会落入本查询；
+     * CAS 入队间隙崩溃留下的无租约墓碑仍按 updateTime 窗口回收。
      */
     public List<SubTask> findStaleRunning(Instant staleBefore, int limit) {
+        Instant now = Instant.now();
+        Criteria expiredLease = new Criteria().andOperator(
+                Criteria.where("leaseExpireAt").ne(null),
+                Criteria.where("leaseExpireAt").lt(now));
+        Criteria noLeaseStale = new Criteria().andOperator(
+                new Criteria().orOperator(
+                        Criteria.where("leaseExpireAt").is(null),
+                        Criteria.where("leaseExpireAt").exists(false)),
+                Criteria.where("updateTime").lt(staleBefore));
         Query query = new Query();
         query.addCriteria(Criteria.where("status").is(TaskStatuses.SUB_RUNNING)
-                .and("updateTime").lt(staleBefore));
+                .orOperator(expiredLease, noLeaseStale));
         query.with(Sort.by(Sort.Direction.ASC, "updateTime"));
         query.limit(Math.max(1, limit));
         return mongoTemplate.find(query, SubTask.class);

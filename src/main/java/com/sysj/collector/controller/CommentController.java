@@ -12,6 +12,7 @@ import com.sysj.collector.domain.dao.CommentDao;
 import com.sysj.collector.domain.dao.SubTaskDao;
 import com.sysj.collector.domain.dao.MasterTaskDao;
 import com.sysj.collector.config.ApiKeyAuthenticator;
+import com.sysj.collector.config.TaskOwnerBinder;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.tags.Tag;
 import jakarta.servlet.http.HttpServletRequest;
@@ -53,6 +54,9 @@ public class CommentController {
 
     /** 凭据注册表：归属校验需要把 API-Key 映射为调用方身份（修 R5）。 */
     private final ApiKeyAuthenticator apiKeyAuthenticator;
+
+    /** 创建任务时强制 userId = API Key owner。 */
+    private final TaskOwnerBinder taskOwnerBinder;
 
     /** 任务归属校验开关（修 R5），缺省关闭 = 保持存量调用方行为。 */
     @Value("${collector.auth.task-isolation-enabled:false}")
@@ -108,17 +112,19 @@ public class CommentController {
 
     @PostMapping("/collect/async")
     @Operation(summary = "异步提交采集任务", description = "适用于多链接或供应商不支持即时返回的场景")
-    public ResponseEntity<Map<String, Object>> collectAsync(@RequestBody @Valid TaskSubmitRequest request) {
+    public ResponseEntity<Map<String, Object>> collectAsync(@RequestBody @Valid TaskSubmitRequest request,
+                                                            HttpServletRequest httpRequest) {
         List<String> links = request.getLinks();
         if (links == null || links.isEmpty()) {
             return ResponseEntity.badRequest().body(Map.of("success", false, "error", "links不能为空"));
         }
+        String userId = taskOwnerBinder.bind(request.getUserId(), httpRequest);
         log.info("异步采集请求: userId={} platform={} links={}",
-                request.getUserId(), request.getPlatform(), links.size());
+                userId, request.getPlatform(), links.size());
 
         // 1. 创建主任务（idempotencyKey 非空时重复提交返回已有任务）
         MasterTask masterTask = taskManagementService.createMasterTask(TaskCreateCommand.builder()
-                .userId(request.getUserId())
+                .userId(userId)
                 .userTierCode(request.getUserTierCode())
                 .platformCode(request.getPlatform())
                 .featureCode(request.getFunction())
@@ -143,16 +149,18 @@ public class CommentController {
 
     @PostMapping("/tasks")
     @Operation(summary = "创建异步采集任务", description = "通用接口，支持多链接多参数")
-    public ResponseEntity<Map<String, Object>> createTask(@RequestBody @Valid TaskSubmitRequest request) {
+    public ResponseEntity<Map<String, Object>> createTask(@RequestBody @Valid TaskSubmitRequest request,
+                                                          HttpServletRequest httpRequest) {
         List<String> links = request.getLinks();
         if (links == null || links.isEmpty()) {
             return ResponseEntity.badRequest().body(Map.of("success", false, "error", "links不能为空"));
         }
+        String userId = taskOwnerBinder.bind(request.getUserId(), httpRequest);
         log.info("创建任务请求: userId={} platform={} links={}",
-                request.getUserId(), request.getPlatform(), links.size());
+                userId, request.getPlatform(), links.size());
 
         MasterTask masterTask = taskManagementService.createMasterTask(TaskCreateCommand.builder()
-                .userId(request.getUserId())
+                .userId(userId)
                 .userTierCode(request.getUserTierCode())
                 .platformCode(request.getPlatform())
                 .featureCode(request.getFunction())
@@ -190,7 +198,11 @@ public class CommentController {
     @Operation(summary = "混合平台链接自动分派",
             description = "提交混合平台链接，自动识别平台并拆分为各平台异步任务；"
                     + "返回批次ID、各平台子任务、逐链接判定与错误码（200/400/422/503）")
-    public ResponseEntity<LinkDispatchResult> dispatchLinks(@RequestBody LinkDispatchRequest request) {
+    public ResponseEntity<LinkDispatchResult> dispatchLinks(@RequestBody LinkDispatchRequest request,
+                                                            HttpServletRequest httpRequest) {
+        if (request != null) {
+            request.setUserId(taskOwnerBinder.bind(request.getUserId(), httpRequest));
+        }
         log.info("混合平台自动分派请求: userId={} links={}",
                 request == null ? null : request.getUserId(),
                 request == null || request.getLinks() == null ? 0 : request.getLinks().size());

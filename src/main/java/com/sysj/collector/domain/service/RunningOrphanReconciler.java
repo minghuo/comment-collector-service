@@ -16,9 +16,10 @@ import java.util.List;
 
 /**
  * 陈旧 RUNNING 子任务对账：CAS 入队间隙崩溃或异常补偿遗漏时留下的墓碑，
- * 超过 {@code collector.recovery.stale-running-ms} 后重新交回投递路径。
+ * 以及 {@code leaseExpireAt} 已过期的无主执行，重新交回投递路径。
  *
- * <p>执行中的任务会由消费者心跳刷新 {@code updateTime}，不会落入本扫描窗口。
+ * <p>执行中的任务由消费者续租（lease + updateTime），不会落入本扫描窗口；
+ * 他实例 stealLease 后旧执行的终态写入会因 fencing 失败而丢弃（RV-004）。
  */
 @Slf4j
 @Component
