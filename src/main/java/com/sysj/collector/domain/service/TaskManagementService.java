@@ -90,6 +90,10 @@ public class TaskManagementService implements TaskResultListener {
     @Value("${collector.task.auto-paging.max-pages:10}")
     private int autoPagingMaxPagesDefault;
 
+    /** 单用户在途子任务配额；&lt;=0 表示不限制。 */
+    @Value("${collector.task.per-user-inflight-limit:0}")
+    private int perUserInflightLimitDefault;
+
     /**
      * "陈旧 RUNNING"判据默认值（毫秒）：启动恢复时，RUNNING 子任务的 update_time 早于
      * {@code now - 该值} 才视为上个实例留下的墓碑并可被接管（见 {@link SubTaskDao#markRunningIfStale}）。
@@ -122,6 +126,34 @@ public class TaskManagementService implements TaskResultListener {
         return (int) systemConfigService.getLong("collector.task.auto-paging.max-pages", autoPagingMaxPagesDefault);
     }
 
+    private int perUserInflightLimit() {
+        return (int) systemConfigService.getLong(
+                "collector.task.per-user-inflight-limit", perUserInflightLimitDefault);
+    }
+
+    /**
+     * 单用户在途配额：ACTIVE/PENDING 主任务下非终态子任务数 + 本次所需 ≤ 限额。
+     *
+     * @throws QueueFullException 超限（与全局队列满同为 503 语义）
+     */
+    private void enforcePerUserInflightQuota(String userId, int slotsNeeded) {
+        int limit = perUserInflightLimit();
+        if (limit <= 0 || userId == null || userId.isBlank()) {
+            return;
+        }
+        List<MasterTask> openMasters = masterTaskDao.findByUserIdAndStatusIn(
+                userId, List.of(TaskStatuses.MASTER_ACTIVE, TaskStatuses.MASTER_PENDING));
+        List<String> masterIds = openMasters.stream().map(MasterTask::getId).toList();
+        long inflight = subTaskDao.countByMasterTaskIdsAndStatusIn(
+                masterIds, TaskStatuses.SUB_NON_TERMINAL);
+        if (inflight + slotsNeeded > limit) {
+            log.warn("用户在途配额已满: userId={} inflight={} needed={} limit={}",
+                    userId, inflight, slotsNeeded, limit);
+            throw new QueueFullException((int) inflight, limit,
+                    (int) Math.max(0, limit - inflight));
+        }
+    }
+
     /**
      * 创建主任务并拆分为子任务（命令对象形式）。
      *
@@ -146,6 +178,7 @@ public class TaskManagementService implements TaskResultListener {
         //    必须在落库之前：否则拒绝时会留下"主任务已建、子任务拆了一半"的脏数据。
         //    必须整批预留：部分受理对调用方毫无意义（既没拿到 503、也无法整批重试）。
         int slotsNeeded = Math.max(1, cmd.getLinks() == null ? 1 : cmd.getLinks().size());
+        enforcePerUserInflightQuota(cmd.getUserId(), slotsNeeded);
         collectionFacade.reserveCapacity(slotsNeeded);
         int slotsUnused = slotsNeeded;
         try {
@@ -317,6 +350,13 @@ public class TaskManagementService implements TaskResultListener {
             if (markSubTaskFailed(subTask, "服务繁忙：异步队列已满，请稍后重试")) {
                 recordOutcomeAndFinish(masterTask.getId(), false);
             }
+        } catch (Exception e) {
+            // CAS 已置 RUNNING 但入队失败（非容量满）：必须收回，禁止留下无消息的 RUNNING 墓碑。
+            log.error("子任务入队异常，收回 RUNNING: subTaskId={} error={}",
+                    subTask.getId(), e.getMessage(), e);
+            if (markSubTaskFailed(subTask, "入队失败: " + e.getMessage())) {
+                recordOutcomeAndFinish(masterTask.getId(), false);
+            }
         }
     }
 
@@ -345,6 +385,14 @@ public class TaskManagementService implements TaskResultListener {
         } catch (QueueFullException qfe) {
             log.info("重投被队列拒绝，推迟到下次扫描: subTaskId={} retryCount={} 推迟{}ms",
                     subTask.getId(), subTask.getRetryCount(), queueRescheduleMs);
+            subTaskDao.markRetryingFromRunning(subTask.getId(),
+                    Instant.now().plusMillis(Math.max(1000, queueRescheduleMs)));
+            subTask.setStatus(ST_RETRYING);
+            subTask.setNextExecuteTime(Instant.now().plusMillis(Math.max(1000, queueRescheduleMs)));
+        } catch (Exception e) {
+            // 与首投一致：领取后入队失败必须推回 RETRYING，避免 RUNNING 悬挂。
+            log.error("重投入队异常，推回 RETRYING: subTaskId={} error={}",
+                    subTask.getId(), e.getMessage(), e);
             subTaskDao.markRetryingFromRunning(subTask.getId(),
                     Instant.now().plusMillis(Math.max(1000, queueRescheduleMs)));
             subTask.setStatus(ST_RETRYING);
@@ -494,7 +542,19 @@ public class TaskManagementService implements TaskResultListener {
         continuation.setPageCursor(next.get());
         continuation.setCreateTime(Instant.now());
         continuation.setUpdateTime(Instant.now());
-        subTaskDao.save(continuation);
+        try {
+            // 唯一键 (master_task_id, link, page_count) 防并发重复续采；
+            // 先落子任务再 inc：插入失败则不扩张总数，避免虚高。
+            subTaskDao.save(continuation);
+        } catch (DuplicateKeyException dke) {
+            log.info("续采子任务已存在，跳过: masterTaskId={} link={} pageCount={}",
+                    masterTask.getId(), parent.getLink(), parentDepth + 1);
+            return;
+        } catch (org.springframework.dao.DuplicateKeyException dke) {
+            log.info("续采子任务已存在，跳过: masterTaskId={} link={} pageCount={}",
+                    masterTask.getId(), parent.getLink(), parentDepth + 1);
+            return;
+        }
 
         masterTaskDao.incTotalLinks(masterTask.getId(), 1);
         log.info("自动翻页续采: parent={} → child={} pageCount={} cursor={}",

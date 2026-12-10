@@ -92,6 +92,10 @@ public class AsyncTaskConsumer {
     /** 上次真正执行接管扫描的时刻（毫秒），用于动态间隔判定。 */
     private final AtomicLong lastClaimSweepAt = new AtomicLong(0);
 
+    /** 处理期心跳间隔（毫秒）：刷新 Mongo updateTime + 自 XCLAIM 续租，防止被误接管。 */
+    @Value("${collector.queue.processing-heartbeat-ms:30000}")
+    private long processingHeartbeatMs;
+
     private final RedisTaskStream taskStream;
     private final CommentCollectionFacade facade;
     private final AccountHistoryFacade accountHistoryFacade;
@@ -103,6 +107,7 @@ public class AsyncTaskConsumer {
     private final RedisHealthMonitor redisHealth;
 
     private ExecutorService consumerExecutor;
+    private ExecutorService heartbeatExecutor;
     private String consumerName;
     private volatile boolean running = true;
 
@@ -139,17 +144,24 @@ public class AsyncTaskConsumer {
             t.setDaemon(false);
             return t;
         });
+        this.heartbeatExecutor = Executors.newCachedThreadPool(r -> {
+            Thread t = new Thread(r, "collector-heartbeat-" + System.nanoTime());
+            t.setDaemon(true);
+            return t;
+        });
         for (int i = 0; i < threads; i++) {
             consumerExecutor.submit(this::consumeLoop);
         }
-        log.info("Redis Stream 消费者已启动: consumer={} threads={} blockMs={} claimMinIdle={}ms（claimMinIdle/扫描条数/扫描间隔可用 system_config 热覆盖）",
-                consumerName, threads, blockMs, claimMinIdleMs());
+        log.info("Redis Stream 消费者已启动: consumer={} threads={} blockMs={} claimMinIdle={}ms heartbeat={}ms"
+                        + "（claimMinIdle/扫描条数/扫描间隔可用 system_config 热覆盖）",
+                consumerName, threads, blockMs, claimMinIdleMs(), processingHeartbeatMs);
     }
 
     @PreDestroy
     public void shutdown() {
         running = false;
         consumerExecutor.shutdown();
+        heartbeatExecutor.shutdownNow();
         try {
             if (!consumerExecutor.awaitTermination(10, TimeUnit.SECONDS)) {
                 log.warn("消费者停止超时：未确认消息将留在 PEL，由 XCLAIM 接管或下次启动后的 pending 清扫接管");
@@ -314,8 +326,8 @@ public class AsyncTaskConsumer {
                 return;
             }
 
-            // 执行 + 回写
-            executeAndReport(request);
+            // 执行 + 回写（处理期心跳：刷新 Mongo updateTime + 自 XCLAIM 续租）
+            runWithHeartbeat(request.getSubTaskId(), tier, id, () -> executeAndReport(request));
             taskStream.ackAndDelete(tier, id);
         } catch (Exception e) {
             // 不确认：留 PEL，等 XCLAIM（claim-min-idle-ms 后）或下次 pending 清扫重投
@@ -324,6 +336,45 @@ public class AsyncTaskConsumer {
                     tier, id, request.getSubTaskId(), e.getMessage(), e);
             sleepQuiet(5000);
         }
+    }
+
+    /**
+     * 在执行期间周期性心跳，避免长任务被陈旧 RUNNING 对账或 XCLAIM 误接管。
+     */
+    private void runWithHeartbeat(String subTaskId, String tier, RecordId recordId, HeartbeatWork work)
+            throws Exception {
+        java.util.concurrent.atomic.AtomicBoolean alive = new java.util.concurrent.atomic.AtomicBoolean(true);
+        java.util.concurrent.Future<?> heartbeat = heartbeatExecutor.submit(() -> {
+            while (alive.get() && running) {
+                try {
+                    Thread.sleep(Math.max(5_000L, processingHeartbeatMs));
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    return;
+                }
+                if (!alive.get()) {
+                    return;
+                }
+                try {
+                    subTaskDao.touchRunning(subTaskId);
+                    // minIdle=0：把自己名下条目再 claim 一次，重置 idle，防止他实例 XCLAIM
+                    taskStream.claim(tier, consumerName, 0L, List.of(recordId));
+                } catch (Exception e) {
+                    log.debug("处理期心跳失败(忽略): subTaskId={} error={}", subTaskId, e.getMessage());
+                }
+            }
+        });
+        try {
+            work.run();
+        } finally {
+            alive.set(false);
+            heartbeat.cancel(true);
+        }
+    }
+
+    @FunctionalInterface
+    private interface HeartbeatWork {
+        void run() throws Exception;
     }
 
     /**

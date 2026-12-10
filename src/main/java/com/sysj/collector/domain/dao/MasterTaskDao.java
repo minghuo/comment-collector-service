@@ -76,6 +76,19 @@ public class MasterTaskDao {
     }
 
     /**
+     * 按用户 + 状态集合查询（在途配额统计用）。
+     */
+    public List<MasterTask> findByUserIdAndStatusIn(String userId, List<String> statuses) {
+        if (userId == null || userId.isBlank() || statuses == null || statuses.isEmpty()) {
+            return List.of();
+        }
+        Query query = new Query();
+        query.addCriteria(Criteria.where("userId").is(userId).and("status").in(statuses));
+        query.with(Sort.by(Sort.Direction.ASC, "createTime"));
+        return mongoTemplate.find(query, MasterTask.class);
+    }
+
+    /**
      * 统计某状态的任务数。
      */
     public long countByStatus(String status) {

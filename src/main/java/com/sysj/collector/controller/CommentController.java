@@ -58,6 +58,10 @@ public class CommentController {
     @Value("${collector.auth.task-isolation-enabled:false}")
     private boolean taskIsolationEnabled;
 
+    /** 队列状态接口是否要求管理员密钥（运维端点，与配置写保护同套 admin-keys）。 */
+    @Value("${collector.auth.queue-status-require-admin:false}")
+    private boolean queueStatusRequireAdmin;
+
     // ── 归属校验（修 R5） ──────────────────────────────────────────────────
 
     /**
@@ -349,8 +353,19 @@ public class CommentController {
 
     @GetMapping("/queue/status")
     @Operation(summary = "查询任务队列状态",
-            description = "包含队列长度、容量上限与剩余名额；剩余为 0 时新的异步提交会被拒绝（HTTP 503）")
-    public ResponseEntity<Map<String, Object>> queueStatus() {
+            description = "包含队列长度、容量上限与剩余名额；剩余为 0 时新的异步提交会被拒绝（HTTP 503）。"
+                    + "collector.auth.queue-status-require-admin=true 时需管理员密钥。")
+    public ResponseEntity<Map<String, Object>> queueStatus(HttpServletRequest request) {
+        if (queueStatusRequireAdmin
+                && !apiKeyAuthenticator.isAdmin(request.getHeader(apiKeyAuthenticator.headerName()))) {
+            log.warn("队列状态查询被拒绝: ip={} 原因=未携带有效管理员密钥", request.getRemoteAddr());
+            Map<String, Object> denied = new HashMap<>();
+            denied.put("success", false);
+            denied.put("code", "FORBIDDEN");
+            denied.put("message", "队列状态接口需要管理员密钥（请求头 " + apiKeyAuthenticator.headerName()
+                    + "，值取自 collector.auth.admin-keys）");
+            return ResponseEntity.status(403).body(denied);
+        }
         Map<String, Object> status = new HashMap<>();
         status.put("queueSize", collectionFacade.getQueueSize());
         status.put("queueCapacity", collectionFacade.getQueueCapacity());

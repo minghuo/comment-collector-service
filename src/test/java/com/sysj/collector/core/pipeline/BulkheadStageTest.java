@@ -205,6 +205,34 @@ class BulkheadStageTest {
     }
 
     @Test
+    void resizeSameHolderDoesNotDoublePermits() throws Exception {
+        BulkheadStage stage = stage(true, 5000L);
+        ProviderConfig provider = new ProviderConfig();
+        provider.setProviderKey("resize_demo");
+        provider.setFlowEffect("REJECT");
+        InvocationContext low = new InvocationContext(null, "demo", "comment", provider, 15_000L, 1, 0);
+        CountDownLatch entered = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        occupier(stage, low, entered, release);
+        assertTrue(entered.await(5, TimeUnit.SECONDS));
+
+        // 热改到 2：同一 Holder 放大，不应再出现第二份满额信号量
+        InvocationContext high = new InvocationContext(null, "demo", "comment", provider, 15_000L, 2, 0);
+        assertEquals("ok", stage.invoke(high, () -> "ok"));
+        assertEquals("1/2", stage.snapshot().get(high.supplierKey()));
+
+        // 仍只有一个空闲许可：再占一个后应满
+        CountDownLatch entered2 = new CountDownLatch(1);
+        CountDownLatch release2 = new CountDownLatch(1);
+        Thread t2 = occupier(stage, high, entered2, release2);
+        assertTrue(entered2.await(5, TimeUnit.SECONDS));
+        assertThrows(BulkheadFullException.class, () -> stage.invoke(high, () -> "third"));
+        release.countDown();
+        release2.countDown();
+        t2.join(2000L);
+    }
+
+    @Test
     void nullProviderQueueWaitFallsBackToCeilingInsteadOfFailing() throws Exception {
         BulkheadStage stage = stage(true, 150L);
         InvocationContext ctx = ctx("THROTTLE_QUEUE", null);

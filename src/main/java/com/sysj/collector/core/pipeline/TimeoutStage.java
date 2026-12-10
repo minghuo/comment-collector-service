@@ -13,9 +13,12 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Future;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.Semaphore;
 import java.util.concurrent.SynchronousQueue;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.ThreadPoolExecutor;
@@ -28,32 +31,12 @@ import java.util.function.Supplier;
 /**
  * 单次调用限时（§9.5，借鉴 B-03）。
  *
- * <p>实现方式：把调用丢到工作线程上，调用方 {@code Future.get(timeout)}。到点后 {@code cancel(true)}。
+ * <p>实现方式：把调用丢到<strong>按供应商分区</strong>的工作线程上，调用方 {@code Future.get(timeout)}。
+ * 到点后 {@code cancel(true)}。
  *
- * <h3>它保证了什么、没保证什么（必读）</h3>
- * <ul>
- *   <li><b>保证</b>：调用方（消费者线程 / 同步请求线程）一定在 {@code timeout_ms} 内返回，
- *       于是可以立刻切换到下一个候选供应商，整条任务不会因为一个卡死的下游而永久挂住。</li>
- *   <li><b>不保证</b>：底层网络请求被真的终止。{@code http-client-utils} 用的是 OkHttp，
- *       线程中断对阻塞中的 socket 读**不可靠** —— 默认 {@code callTimeout=60s}
- *       才是网络层真正的截止线。因此被中断的调用可能继续占用工作线程直到它自己超时。</li>
- *   <li><b>结论</b>：本线程池用 {@code SynchronousQueue}（不排队）+ 有上限的线程数。
- *       池满时**立即拒绝**而不是排队 —— 排队会让"限时"这个承诺失效（排队时间也计入调用方等待）。
- *       因此运维应保证 {@code timeout_ms ≤ OkHttp 的 callTimeout(默认 60s)}，
- *       并按 {@code 峰值速率 × 线程滞留时长} 估算池大小。</li>
- * </ul>
- *
- * <h3>副作用</h3>
- * <p>供应商实现代码在 {@code collector-provider-*} 线程上执行，不再是消费者线程。
- * 这对本项目无影响（供应商只用 HTTP + 局部变量，没有 ThreadLocal 依赖），但接入新供应商时要注意。
- *
- * <h3>2026-10-11 修订：开关与池大小支持热覆盖</h3>
- * 三个参数此前是纯 {@code @Value}（改配置必须重启），与其它组件的"properties 默认 + system_config 覆盖"
- * 范式不一致。现在 {@code collector.pipeline.enabled} / {@code collector.pipeline.timeout-enabled} /
- * {@code collector.pipeline.timeout-threads} 可被 DB 值覆盖：
- * 开关每次调用现读；池大小由 {@link #refreshPoolSize()} 每
- * {@code collector.pipeline.timeout-threads-refresh-ms}（默认 30s）核对一次，
- * 变化时 {@code setMaximumPoolSize} 原地调整（缩小后多余的空闲线程会自然回收，在途调用不受影响）。
+ * <h3>全局天花板（RV-001）</h3>
+ * 使用公平 {@link Semaphore} 在<strong>提交前</strong>取得全局许可，任务结束（含拒绝提交、超时后
+ * 工作线程退出）时归还，避免 check-then-act 竞态导致跨供应商总并发超限。
  */
 @Slf4j
 @Component
@@ -61,45 +44,54 @@ public class TimeoutStage implements ProviderInvocationStage {
 
     private final SystemConfigService systemConfigService;
 
-    /** 管线总开关（压测时逐项隔离用，见 §9.2）。 */
     @Value("${collector.pipeline.enabled:true}")
     private boolean pipelineEnabledDefault;
 
-    /** 限时阶段单独开关。 */
     @Value("${collector.pipeline.timeout-enabled:true}")
     private boolean timeoutEnabledDefault;
 
-    /** 限时工作线程数；&lt;=0 表示按 CPU 自动（availableProcessors × 8，下限 64）。 */
+    /** 全局限时线程天花板；&lt;=0 表示按 CPU 自动（availableProcessors × 8，下限 64）。 */
     @Value("${collector.pipeline.timeout-threads:0}")
     private int configuredThreadsDefault;
 
-    private ThreadPoolExecutor executor;
+    /** 供应商未配置 maxConcurrency 时，单供应商池默认上限。 */
+    @Value("${collector.pipeline.timeout-per-supplier-threads:4}")
+    private int perSupplierThreadsDefault;
+
+    private final ConcurrentHashMap<String, ThreadPoolExecutor> pools = new ConcurrentHashMap<>();
+    private final Object poolLock = new Object();
+    private final Object globalPermitLock = new Object();
+    private final AtomicInteger globalActive = new AtomicInteger();
     private final AtomicLong rejected = new AtomicLong();
     private final AtomicLong timedOut = new AtomicLong();
+    private volatile int globalMaxThreads;
+    /** 提交前取得、工作线程结束时归还；容量 = globalMaxThreads。 */
+    private volatile Semaphore globalPermits;
 
     public TimeoutStage(SystemConfigService systemConfigService) {
         this.systemConfigService = systemConfigService;
     }
 
-    /** 管线总开关：DB 覆盖 properties 默认。 */
     private boolean pipelineEnabled() {
         return systemConfigService.getBool("collector.pipeline.enabled", pipelineEnabledDefault);
     }
 
-    /** 限时阶段开关：DB 覆盖 properties 默认。 */
     private boolean timeoutEnabled() {
         return systemConfigService.getBool("collector.pipeline.timeout-enabled", timeoutEnabledDefault);
     }
 
-    /** 配置的线程数（<=0 表示按 CPU 自动）：DB 覆盖 properties 默认。 */
     private int configuredThreads() {
         return systemConfigService.getInt("collector.pipeline.timeout-threads", configuredThreadsDefault);
     }
 
-    /** 实际生效的线程数：配置 > 0 用配置值，否则按 CPU 自动（下限 64）。 */
-    private int effectiveThreads() {
+    private int effectiveGlobalThreads() {
         int configured = configuredThreads();
         return configured > 0 ? configured : autoThreads();
+    }
+
+    private int perSupplierDefault() {
+        return Math.max(1, systemConfigService.getInt(
+                "collector.pipeline.timeout-per-supplier-threads", perSupplierThreadsDefault));
     }
 
     private static int autoThreads() {
@@ -108,51 +100,41 @@ public class TimeoutStage implements ProviderInvocationStage {
 
     @PostConstruct
     public void init() {
-        int threads = effectiveThreads();
-        AtomicInteger seq = new AtomicInteger();
-        ThreadFactory factory = r -> {
-            Thread t = new Thread(r, "collector-provider-" + seq.incrementAndGet());
-            t.setDaemon(true);
-            return t;
-        };
-        // corePoolSize=0 + SynchronousQueue：有活就新建线程（直到 max），没活就回收；**不排队**
-        this.executor = new ThreadPoolExecutor(0, threads, 60L, TimeUnit.SECONDS,
-                new SynchronousQueue<>(), factory, new ThreadPoolExecutor.AbortPolicy());
-        this.executor.allowCoreThreadTimeOut(true);
-        log.info("调用限时线程池: maxThreads={}（{}）队列=不排队",
-                threads, configuredThreads() > 0 ? "来自配置" : "按 CPU 自动");
+        this.globalMaxThreads = effectiveGlobalThreads();
+        this.globalPermits = new Semaphore(globalMaxThreads, true);
+        log.info("调用限时线程池: globalMax={}（{}）perSupplierDefault={} 队列=不排队 隔离=按供应商 全局许可=Semaphore",
+                globalMaxThreads, configuredThreads() > 0 ? "来自配置" : "按 CPU 自动", perSupplierDefault());
     }
 
-    /**
-     * 周期性核对线程池上限是否与当前配置一致（DB 改动最多 60s 生效，这里 30s 核对一次）。
-     *
-     * <p>只在数值真的变化时调用 {@code setMaximumPoolSize}（它会打断线程池内部协调：
-     * 缩小时中断空闲工作线程），避免无谓抖动。
-     */
     @Scheduled(fixedDelayString = "${collector.pipeline.timeout-threads-refresh-ms:30000}")
     public void refreshPoolSize() {
-        if (executor == null) {
+        int target = effectiveGlobalThreads();
+        if (target == globalMaxThreads) {
             return;
         }
-        int target = effectiveThreads();
-        int current = executor.getMaximumPoolSize();
-        if (target == current) {
-            return;
-        }
-        try {
-            executor.setMaximumPoolSize(target);
-            log.info("调用限时线程池上限热更新: {} → {}（活跃 {}，队列=不排队）",
-                    current, target, executor.getActiveCount());
-        } catch (IllegalArgumentException e) {
-            log.warn("调用限时线程池上限调整失败(忽略本次): {} → {} error={}", current, target, e.getMessage());
+        synchronized (globalPermitLock) {
+            int previous = globalMaxThreads;
+            if (target == previous) {
+                return;
+            }
+            Semaphore permits = globalPermits;
+            if (target > previous) {
+                permits.release(target - previous);
+            } else {
+                permits.tryAcquire(previous - target);
+            }
+            globalMaxThreads = target;
+            log.info("调用限时全局天花板热更新: {} → {}（已占用许可约 {}，available={}）",
+                    previous, target, previous - permits.availablePermits(), permits.availablePermits());
         }
     }
 
     @PreDestroy
     public void shutdown() {
-        if (executor != null) {
-            executor.shutdownNow();
+        for (Map.Entry<String, ThreadPoolExecutor> e : pools.entrySet()) {
+            e.getValue().shutdownNow();
         }
+        pools.clear();
     }
 
     @Override
@@ -171,24 +153,47 @@ public class TimeoutStage implements ProviderInvocationStage {
             return next.get();
         }
 
-        Future<T> future;
-        try {
-            future = executor.submit(next::get);
-        } catch (RejectedExecutionException ree) {
+        long waitMs = ctx.effectiveTimeoutMs();
+        if (waitMs <= 0L) {
+            rejected.incrementAndGet();
+            throw ProviderTimeoutException.singleCall(ctx.providerKey(), ctx.timeoutMs());
+        }
+
+        Semaphore permits = globalPermits;
+        if (!permits.tryAcquire()) {
             rejected.incrementAndGet();
             throw new ProviderInvocationException(ctx.providerKey(),
-                    "供应商 [" + ctx.providerKey() + "] 调用被拒：限时线程池已满（maxThreads="
+                    "供应商 [" + ctx.providerKey() + "] 调用被拒：限时线程全局天花板已满（max="
+                            + globalMaxThreads + "，available=" + permits.availablePermits() + "）");
+        }
+
+        ThreadPoolExecutor executor = poolFor(ctx.supplierKey(), ctx.maxConcurrency());
+        Future<T> future;
+        try {
+            future = executor.submit(() -> {
+                globalActive.incrementAndGet();
+                try {
+                    return next.get();
+                } finally {
+                    globalActive.decrementAndGet();
+                    permits.release();
+                }
+            });
+        } catch (RejectedExecutionException ree) {
+            permits.release();
+            rejected.incrementAndGet();
+            throw new ProviderInvocationException(ctx.providerKey(),
+                    "供应商 [" + ctx.providerKey() + "] 调用被拒：供应商限时池已满（maxThreads="
                             + executor.getMaximumPoolSize() + "，活跃 " + executor.getActiveCount()
-                            + "）—— 通常是下游卡死导致线程滞留，请检查该供应商的真实响应时间", ree);
+                            + "）—— 通常是该下游卡死导致线程滞留", ree);
         }
 
         try {
-            return future.get(ctx.timeoutMs(), TimeUnit.MILLISECONDS);
+            return future.get(waitMs, TimeUnit.MILLISECONDS);
         } catch (TimeoutException te) {
-            // 中断只能"尽力而为"：OkHttp 不响应中断时工作线程会继续占着，直到它自己的 callTimeout
             future.cancel(true);
             timedOut.incrementAndGet();
-            throw ProviderTimeoutException.singleCall(ctx.providerKey(), ctx.timeoutMs());
+            throw ProviderTimeoutException.singleCall(ctx.providerKey(), waitMs);
         } catch (InterruptedException ie) {
             future.cancel(true);
             Thread.currentThread().interrupt();
@@ -199,7 +204,48 @@ public class TimeoutStage implements ProviderInvocationStage {
         }
     }
 
-    /** 把工作线程里的异常还原成调用方应该看到的异常。 */
+    /**
+     * 按供应商取/建有界池：上限 = max(1, maxConcurrency)；未配置并发时用 per-supplier 默认。
+     * 池大小不超过全局天花板。
+     */
+    private ThreadPoolExecutor poolFor(String supplierKey, int maxConcurrency) {
+        ThreadPoolExecutor existing = pools.get(supplierKey);
+        int desired = Math.max(1, maxConcurrency > 0 ? maxConcurrency : perSupplierDefault());
+        desired = Math.min(desired, Math.max(1, globalMaxThreads));
+        if (existing != null && existing.getMaximumPoolSize() == desired) {
+            return existing;
+        }
+        synchronized (poolLock) {
+            ThreadPoolExecutor current = pools.get(supplierKey);
+            if (current != null && current.getMaximumPoolSize() == desired) {
+                return current;
+            }
+            if (current != null) {
+                try {
+                    current.setMaximumPoolSize(desired);
+                    log.info("供应商限时池上限热更新: key={} → {}", supplierKey, desired);
+                    return current;
+                } catch (IllegalArgumentException e) {
+                    log.warn("供应商限时池调整失败，重建: key={} error={}", supplierKey, e.getMessage());
+                    current.shutdown();
+                }
+            }
+            AtomicInteger seq = new AtomicInteger();
+            String prefix = "collector-provider-" + supplierKey.replace(':', '-') + "-";
+            ThreadFactory factory = r -> {
+                Thread t = new Thread(r, prefix + seq.incrementAndGet());
+                t.setDaemon(true);
+                return t;
+            };
+            ThreadPoolExecutor created = new ThreadPoolExecutor(0, desired, 60L, TimeUnit.SECONDS,
+                    new SynchronousQueue<>(), factory, new ThreadPoolExecutor.AbortPolicy());
+            created.allowCoreThreadTimeOut(true);
+            pools.put(supplierKey, created);
+            log.info("供应商限时池初始化: key={} maxThreads={}", supplierKey, desired);
+            return created;
+        }
+    }
+
     private RuntimeException unwrap(InvocationContext ctx, ExecutionException ee) {
         Throwable cause = ee.getCause() == null ? ee : ee.getCause();
         if (cause instanceof RuntimeException re) {
@@ -212,25 +258,25 @@ public class TimeoutStage implements ProviderInvocationStage {
                 "供应商 [" + ctx.providerKey() + "] 调用失败: " + cause.getMessage(), cause);
     }
 
-    // ── 观测 ───────────────────────────────────────────────────────────────
-
-    /** 因线程池满被拒绝的次数。 */
     public long rejectedCount() {
         return rejected.get();
     }
 
-    /** 单次调用超时的次数。 */
     public long timeoutCount() {
         return timedOut.get();
     }
 
-    /** 当前活跃（含滞留）的工作线程数。 */
     public int activeCount() {
-        return executor == null ? 0 : executor.getActiveCount();
+        return globalActive.get();
     }
 
-    /** 线程池上限。 */
     public int maxThreads() {
-        return executor == null ? 0 : executor.getMaximumPoolSize();
+        return globalMaxThreads;
+    }
+
+    /** 测试/观测：当前仍可取得的全局许可数。 */
+    public int availableGlobalPermits() {
+        Semaphore permits = globalPermits;
+        return permits == null ? 0 : permits.availablePermits();
     }
 }

@@ -20,6 +20,7 @@ import org.springframework.stereotype.Component;
 import java.util.Comparator;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
@@ -121,6 +122,17 @@ public class ProviderInvocationPipeline {
     }
 
     /**
+     * 评论入口：携带跨候选共享的真实尝试计数与整次采集 deadline（RV-003）。
+     */
+    public CommonEntity<Comment> invoke(CommentCollectRequest request, ProviderConfig provider,
+                                        CommentProvider impl,
+                                        AtomicInteger providerAttempts, int maxProviderAttempts,
+                                        long deadlineAtMs) {
+        return invoke(request, provider, () -> impl.fetchComments(request),
+                providerAttempts, maxProviderAttempts, deadlineAtMs);
+    }
+
+    /**
      * 通用调用入口：任意功能（评论、账号历史，以及后续互动更新等）共用同一条管线。
      *
      * <p>与评论入口的唯一差别是"谁来发起调用"：评论入口把 {@link CommentProvider#fetchComments} 包成
@@ -135,7 +147,19 @@ public class ProviderInvocationPipeline {
      * @throws ProviderInvocationException 任一阶段拒绝或调用失败
      */
     public <T> T invoke(PipelineRequest request, ProviderConfig provider, Supplier<T> call) {
-        InvocationContext ctx = newContext(request, provider);
+        return invoke(request, provider, call, new AtomicInteger(), 0, Long.MAX_VALUE);
+    }
+
+    /**
+     * 通用调用入口（带跨候选预算）。
+     *
+     * @param providerAttempts    跨候选共享计数器；每次真实触达前 +1
+     * @param maxProviderAttempts 累计上限；&lt;=0 不限制
+     * @param deadlineAtMs        整次采集墙钟截止时刻；TimeoutStage 会把单次超时裁到剩余时间
+     */
+    public <T> T invoke(PipelineRequest request, ProviderConfig provider, Supplier<T> call,
+                        AtomicInteger providerAttempts, int maxProviderAttempts, long deadlineAtMs) {
+        InvocationContext ctx = newContext(request, provider, providerAttempts, maxProviderAttempts, deadlineAtMs);
         long started = System.nanoTime();
         boolean success = false;
         // 供应商代码在限时阶段可能跑在别的线程上，因此这两个必须是跨线程可见的
@@ -156,8 +180,9 @@ public class ProviderInvocationPipeline {
             if (attempted.get()) {
                 router.markProviderOutcome(ctx.platformCode(), ctx.featureCode(), provider, latencyMs, success);
                 if (log.isDebugEnabled()) {
-                    log.debug("供应商调用结果: key={} success={} provider={}ms chain={}ms",
-                            ctx.supplierKey(), success, providerMs, chainMs);
+                    log.debug("供应商调用结果: key={} success={} provider={}ms chain={}ms attempts={}/{}",
+                            ctx.supplierKey(), success, providerMs, chainMs,
+                            ctx.providerAttemptsUsed(), maxProviderAttempts);
                 }
             } else {
                 log.debug("未触达供应商，跳过运行时状态上报: key={} 原因={}", ctx.supplierKey(),
@@ -179,6 +204,12 @@ public class ProviderInvocationPipeline {
      */
     private <T> T attempt(InvocationContext ctx, Supplier<T> call, AtomicBoolean attempted,
                           AtomicLong providerLatencyMs) {
+        if (!ctx.tryConsumeProviderAttempt()) {
+            // NonRetryable：避免 RetryStage 对已耗尽预算反复空转
+            throw new NonRetryableProviderException(ctx.providerKey(),
+                    "跨候选供应商调用次数已耗尽（已用 "
+                            + ctx.providerAttemptsUsed() + "/" + ctx.maxProviderAttempts() + "）");
+        }
         attempted.set(true);
         long started = System.nanoTime();
         T entity;
@@ -200,12 +231,20 @@ public class ProviderInvocationPipeline {
      * {@code max_concurrency} 同理，且 {@code 0} 被当作"不限"而不是"默认值"（可显式关掉 Bulkhead）。
      */
     public InvocationContext newContext(PipelineRequest request, ProviderConfig provider) {
+        return newContext(request, provider, new AtomicInteger(), 0, Long.MAX_VALUE);
+    }
+
+    public InvocationContext newContext(PipelineRequest request, ProviderConfig provider,
+                                        AtomicInteger providerAttempts, int maxProviderAttempts,
+                                        long deadlineAtMs) {
         Long configuredTimeout = provider.getTimeoutMs();
         long timeout = configuredTimeout != null ? configuredTimeout : defaultTimeoutMs();
         Integer configuredConcurrency = provider.getMaxConcurrency();
         int maxConcurrency = configuredConcurrency != null ? configuredConcurrency : defaultMaxConcurrency();
         return new InvocationContext(request, request.getPlatformCode(), request.getFeatureCode(),
-                provider, timeout, maxConcurrency, Math.max(0, provider.getMaxRetry()));
+                provider, timeout, maxConcurrency, Math.max(0, provider.getMaxRetry()),
+                providerAttempts == null ? new AtomicInteger() : providerAttempts,
+                maxProviderAttempts, deadlineAtMs);
     }
 
     /** 按 order 由外到内装配并执行。 */

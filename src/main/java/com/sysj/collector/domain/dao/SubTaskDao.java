@@ -228,6 +228,35 @@ public class SubTaskDao {
     }
 
     /**
+     * 查询陈旧 RUNNING 子任务（{@code updateTime < staleBefore}），供对账扫描接管。
+     *
+     * <p>CAS 置 RUNNING 后进程崩溃、或入队异常补偿遗漏时，会留下无消息的 RUNNING 墓碑；
+     * 超过陈旧窗口后由对账任务交回 {@code TaskManagementService#submitSubTask} 重投。
+     */
+    public List<SubTask> findStaleRunning(Instant staleBefore, int limit) {
+        Query query = new Query();
+        query.addCriteria(Criteria.where("status").is(TaskStatuses.SUB_RUNNING)
+                .and("updateTime").lt(staleBefore));
+        query.with(Sort.by(Sort.Direction.ASC, "updateTime"));
+        query.limit(Math.max(1, limit));
+        return mongoTemplate.find(query, SubTask.class);
+    }
+
+    /**
+     * 刷新仍在执行中的 RUNNING 子任务的 {@code updateTime}（处理期心跳）。
+     *
+     * <p>对账扫描以 updateTime 陈旧判定墓碑；执行中定期 touch，避免长任务被误接管。
+     *
+     * @return true = 仍是 RUNNING 且本次写入生效
+     */
+    public boolean touchRunning(String subTaskId) {
+        Query query = new Query(Criteria.where("id").is(subTaskId)
+                .and("status").is(TaskStatuses.SUB_RUNNING));
+        Update update = new Update().set("updateTime", Instant.now());
+        return mongoTemplate.updateFirst(query, update, SubTask.class).getModifiedCount() == 1;
+    }
+
+    /**
      * 查询重投到期的子任务（RETRYING 且 next_execute_time 已到，创建时间升序，限量）。
      *
      * <p>配套部分索引 {@code idx_retry_scan}（{@code db/init-comment-collector.js}），
@@ -259,6 +288,18 @@ public class SubTaskDao {
      */
     public long countByMasterTaskId(String masterTaskId) {
         return mongoTemplate.count(new Query(Criteria.where("masterTaskId").is(masterTaskId)), SubTask.class);
+    }
+
+    /**
+     * 统计若干主任务下、指定状态集合的子任务数（租户在途配额）。
+     */
+    public long countByMasterTaskIdsAndStatusIn(List<String> masterTaskIds, List<String> statuses) {
+        if (masterTaskIds == null || masterTaskIds.isEmpty() || statuses == null || statuses.isEmpty()) {
+            return 0L;
+        }
+        Query query = new Query();
+        query.addCriteria(Criteria.where("masterTaskId").in(masterTaskIds).and("status").in(statuses));
+        return mongoTemplate.count(query, SubTask.class);
     }
 
     /**

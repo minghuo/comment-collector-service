@@ -58,11 +58,25 @@ public final class HttpUtilProvider {
      * <p>改这个值前先确认上层重试仍覆盖瞬时故障。{@code maxRetry(1)} 合法：
      * 库内 {@code RetryPolicy} 取 {@code Math.max(1, maxAttempts)}。
      *
-     * <p>超时仍采用库默认值（connect/read/write 30s、call 60s）：<b>60s 的 callTimeout 是网络层
-     * 真正的截止线</b> —— 管线的 {@code TimeoutStage} 用 {@code future.cancel(true)} 无法中断
-     * OkHttp 的阻塞读，故不要把 callTimeout 调得比预期上游响应时间还大。
+     * <p>超时与管线对齐：{@code callTimeout}/{@code readTimeout} 默认 20s
+     * （略大于 {@code collector.pipeline.timeout-ms=15000}），让 TimeoutStage 放弃等待后
+     * OkHttp 也能较快释放工作线程，避免慢供应商长期占满共享/分区限时池（SUP-001）。
+     * 可用系统属性 {@code collector.http.call-timeout-seconds} 覆盖。
      */
     private static final int HTTP_MAX_ATTEMPTS = 1;
+
+    /** 网络层 callTimeout（秒）；须 ≥ 管线单次 timeout，且尽量接近以免滞留。 */
+    private static final int CALL_TIMEOUT_SECONDS = Integer.getInteger(
+            "collector.http.call-timeout-seconds", 20);
+
+    private static final int CONNECT_TIMEOUT_SECONDS = Integer.getInteger(
+            "collector.http.connect-timeout-seconds", 10);
+
+    private static final int READ_TIMEOUT_SECONDS = Integer.getInteger(
+            "collector.http.read-timeout-seconds", 20);
+
+    private static final int WRITE_TIMEOUT_SECONDS = Integer.getInteger(
+            "collector.http.write-timeout-seconds", 20);
 
     private HttpUtilProvider() {
     }
@@ -77,15 +91,21 @@ public final class HttpUtilProvider {
         return LocalClientHolder.INSTANCE;
     }
 
-    private static final class ApiClientHolder {
-        private static final HttpUtil INSTANCE = new HttpUtil.Builder()
+    private static HttpUtil.Builder baseBuilder() {
+        return new HttpUtil.Builder()
                 .maxRetry(HTTP_MAX_ATTEMPTS)
-                .build();
+                .connectTimeout(CONNECT_TIMEOUT_SECONDS)
+                .readTimeout(READ_TIMEOUT_SECONDS)
+                .writeTimeout(WRITE_TIMEOUT_SECONDS)
+                .callTimeout(CALL_TIMEOUT_SECONDS);
+    }
+
+    private static final class ApiClientHolder {
+        private static final HttpUtil INSTANCE = baseBuilder().build();
     }
 
     private static final class LocalClientHolder {
-        private static final HttpUtil INSTANCE = new HttpUtil.Builder()
-                .maxRetry(HTTP_MAX_ATTEMPTS)
+        private static final HttpUtil INSTANCE = baseBuilder()
                 .directFallbackOnProxyFailure(true)
                 .build();
     }
