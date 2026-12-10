@@ -122,6 +122,25 @@ public class ApiKeyAuthenticator {
         return parseOwners(apiKeyOwners).get(presented.trim());
     }
 
+    /**
+     * 返回在 {@code api-keys} 中出现、但 {@code api-key-owners} 未映射 owner 的密钥数量。
+     * 供启动校验：隔离开启时每个业务密钥都必须能解析身份。
+     */
+    public int keysMissingOwnerCount() {
+        Set<String> keys = parseKeys(apiKeys);
+        if (keys.isEmpty()) {
+            return 0;
+        }
+        Map<String, String> owners = parseOwners(apiKeyOwners);
+        int missing = 0;
+        for (String key : keys) {
+            if (!owners.containsKey(key) || StringUtils.isBlank(owners.get(key))) {
+                missing++;
+            }
+        }
+        return missing;
+    }
+
     // ── 内部工具 ───────────────────────────────────────────────────────────
 
     /**

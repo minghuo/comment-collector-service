@@ -61,6 +61,13 @@ public class AuthStartupValidator implements ApplicationRunner {
         if (taskIsolationEnabled && StringUtils.isBlank(apiKeyOwners)) {
             problems.add("collector.auth.task-isolation-enabled=true 但 collector.auth.api-key-owners / COLLECTOR_API_KEY_OWNERS 为空");
         }
+        if (taskIsolationEnabled || authEnabled) {
+            int missingOwners = apiKeyAuthenticator.keysMissingOwnerCount();
+            if (missingOwners > 0) {
+                problems.add("有 " + missingOwners
+                        + " 个 collector.auth.api-keys 未在 collector.auth.api-key-owners 中映射 owner");
+            }
+        }
         if ((protectWrites || queueStatusRequireAdmin) && StringUtils.isBlank(adminKeys)) {
             problems.add("写保护或队列状态管理员保护已开启，但 collector.auth.admin-keys / COLLECTOR_ADMIN_KEYS 为空");
         }

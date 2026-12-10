@@ -17,7 +17,8 @@ import java.util.List;
 /**
  * 单用户在途子任务配额（RV-002）：Redis Lua 原子预留/释放，避免 check-then-act 超卖。
  *
- * <p>Redis 不可用时回退到 Mongo 快照计数（软限制）。周期对账用 Mongo 事实纠正漂移。
+ * <p>Redis 不可用时：{@code fail-closed=true}（pro 默认）直接拒绝；否则回退 Mongo 快照软限制。
+ * 周期对账默认<strong>只升不降</strong>，避免覆盖并发预留；用户无开放主任务时强制纠偏。
  */
 @Slf4j
 @Service
@@ -41,10 +42,6 @@ public class UserInflightQuotaService {
             return after
             """, Long.class);
 
-    /** Redis 计数 key TTL（秒）；配合周期对账防永久漂移。 */
-    @Value("${collector.task.per-user-inflight-key-ttl-seconds:604800}")
-    private long keyTtlSecondsDefault;
-
     private static final DefaultRedisScript<Long> RELEASE_SCRIPT = new DefaultRedisScript<>("""
             local cur = tonumber(redis.call('GET', KEYS[1]) or '0')
             local delta = tonumber(ARGV[1])
@@ -60,8 +57,57 @@ public class UserInflightQuotaService {
             return next
             """, Long.class);
 
+    /**
+     * ARGV[1]=mongoActual ARGV[2]=force(0/1) ARGV[3]=ttl
+     * force=0：只升不降（actual &gt; cur 才 SET），避免覆盖并发 INCRBY；
+     * force=1：强制写成 actual（用户无开放主任务时清漂移）。
+     */
+    private static final DefaultRedisScript<Long> RECONCILE_SCRIPT = new DefaultRedisScript<>("""
+            local actual = tonumber(ARGV[1])
+            local force = tonumber(ARGV[2])
+            local ttl = tonumber(ARGV[3])
+            local curRaw = redis.call('GET', KEYS[1])
+            local cur = tonumber(curRaw or '-1')
+            if force == 1 then
+              if actual <= 0 then
+                redis.call('DEL', KEYS[1])
+                return 0
+              end
+              redis.call('SET', KEYS[1], actual)
+              if ttl and ttl > 0 then
+                redis.call('EXPIRE', KEYS[1], ttl)
+              end
+              return actual
+            end
+            if cur < 0 then
+              if actual > 0 then
+                redis.call('SET', KEYS[1], actual)
+                if ttl and ttl > 0 then
+                  redis.call('EXPIRE', KEYS[1], ttl)
+                end
+                return actual
+              end
+              return 0
+            end
+            if actual > cur then
+              redis.call('SET', KEYS[1], actual)
+              if ttl and ttl > 0 then
+                redis.call('EXPIRE', KEYS[1], ttl)
+              end
+              return actual
+            end
+            return cur
+            """, Long.class);
+
+    @Value("${collector.task.per-user-inflight-key-ttl-seconds:604800}")
+    private long keyTtlSecondsDefault;
+
     @Value("${collector.task.per-user-inflight-limit:0}")
     private int limitDefault;
+
+    /** Redis 不可用时是否硬拒绝（true）还是 Mongo 快照软限制（false）。 */
+    @Value("${collector.task.per-user-inflight-fail-closed:false}")
+    private boolean failClosedDefault;
 
     private final StringRedisTemplate redisTemplate;
     private final SystemConfigService systemConfigService;
@@ -74,6 +120,16 @@ public class UserInflightQuotaService {
                 "collector.task.per-user-inflight-limit", limitDefault);
     }
 
+    private boolean failClosed() {
+        return systemConfigService.getBool(
+                "collector.task.per-user-inflight-fail-closed", failClosedDefault);
+    }
+
+    private long keyTtl() {
+        return Math.max(3600L, systemConfigService.getLong(
+                "collector.task.per-user-inflight-key-ttl-seconds", keyTtlSecondsDefault));
+    }
+
     private static String keyOf(String userId) {
         return KEY_PREFIX + userId;
     }
@@ -81,7 +137,7 @@ public class UserInflightQuotaService {
     /**
      * 原子预留 {@code slots} 个在途名额。
      *
-     * @throws QueueFullException 超限
+     * @throws QueueFullException 超限或（fail-closed 下）Redis 不可用
      */
     public void reserve(String userId, int slots) {
         int need = Math.max(1, slots);
@@ -91,10 +147,8 @@ public class UserInflightQuotaService {
         }
         if (redisHealth.isAvailable()) {
             try {
-                long ttl = Math.max(3600L, systemConfigService.getLong(
-                        "collector.task.per-user-inflight-key-ttl-seconds", keyTtlSecondsDefault));
                 Long after = redisTemplate.execute(RESERVE_SCRIPT, List.of(keyOf(userId)),
-                        String.valueOf(need), String.valueOf(lim), String.valueOf(ttl));
+                        String.valueOf(need), String.valueOf(lim), String.valueOf(keyTtl()));
                 if (after != null && after >= 0) {
                     return;
                 }
@@ -106,9 +160,15 @@ public class UserInflightQuotaService {
                 throw e;
             } catch (Exception e) {
                 redisHealth.markFailure("inflightReserve", e);
-                log.warn("用户在途配额 Redis 预留失败，回退 Mongo 快照: userId={} error={}",
-                        userId, e.getMessage());
+                log.warn("用户在途配额 Redis 预留失败: userId={} failClosed={} error={}",
+                        userId, failClosed(), e.getMessage());
+                if (failClosed()) {
+                    throw new QueueFullException(0, lim, 0);
+                }
             }
+        } else if (failClosed()) {
+            log.warn("用户在途配额 fail-closed：Redis 不可用，拒绝预留 userId={}", userId);
+            throw new QueueFullException(0, lim, 0);
         }
         enforceMongoSnapshot(userId, need, lim);
     }
@@ -131,18 +191,23 @@ public class UserInflightQuotaService {
         }
     }
 
-    /** 用 Mongo 非终态子任务数覆盖 Redis 计数（纠偏）。 */
+    /**
+     * 用 Mongo 非终态子任务数纠偏 Redis。
+     *
+     * <p>默认只升不降，避免对账 SET 覆盖并发预留；当用户无 ACTIVE/PENDING 主任务时强制对齐。
+     */
     public void reconcileUser(String userId) {
         if (userId == null || userId.isBlank() || limit() <= 0 || !redisHealth.isAvailable()) {
             return;
         }
-        long actual = mongoInflight(userId);
+        List<MasterTask> openMasters = masterTaskDao.findByUserIdAndStatusIn(
+                userId, List.of(TaskStatuses.MASTER_ACTIVE, TaskStatuses.MASTER_PENDING));
+        boolean force = openMasters.isEmpty();
+        long actual = force ? 0L : subTaskDao.countByMasterTaskIdsAndStatusIn(
+                openMasters.stream().map(MasterTask::getId).toList(), TaskStatuses.SUB_NON_TERMINAL);
         try {
-            if (actual <= 0) {
-                redisTemplate.delete(keyOf(userId));
-            } else {
-                redisTemplate.opsForValue().set(keyOf(userId), String.valueOf(actual));
-            }
+            redisTemplate.execute(RECONCILE_SCRIPT, List.of(keyOf(userId)),
+                    String.valueOf(actual), force ? "1" : "0", String.valueOf(keyTtl()));
         } catch (Exception e) {
             redisHealth.markFailure("inflightReconcile", e);
         }
