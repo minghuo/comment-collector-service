@@ -28,6 +28,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * 账号历史采集门面服务。
@@ -56,17 +57,20 @@ public class AccountHistoryFacade {
     private final ProviderInvocationPipeline pipeline;
     private final ApplicationContext applicationContext;
     private final AccountHistoryDao accountHistoryDao;
+    private final CollectAttemptBudget attemptBudget;
 
     public AccountHistoryFacade(ProviderConfigService configService,
                                 DynamicProviderRouter router,
                                 ProviderInvocationPipeline pipeline,
                                 ApplicationContext applicationContext,
-                                AccountHistoryDao accountHistoryDao) {
+                                AccountHistoryDao accountHistoryDao,
+                                CollectAttemptBudget attemptBudget) {
         this.configService = configService;
         this.router = router;
         this.pipeline = pipeline;
         this.applicationContext = applicationContext;
         this.accountHistoryDao = accountHistoryDao;
+        this.attemptBudget = attemptBudget;
     }
 
     /** 同步采集：执行一次（一页）并直接返回。 */
@@ -119,17 +123,36 @@ public class AccountHistoryFacade {
                 return AccountHistoryCollectResult.failed(routeResult.reason());
             }
 
-            // 5. 遍历候选并执行，失败自动切换
+            // 5. 遍历候选并执行，失败自动切换（与评论门面同口径的 deadline / 尝试预算 / OPEN 跳过）
             Set<String> excludedKeys = new HashSet<>();
             Map<String, String> providerErrors = new LinkedHashMap<>();
+            long deadlineAt = attemptBudget.deadlineAtMs();
+            int maxAttempts = attemptBudget.maxAttempts();
+            AtomicInteger attemptsUsed = attemptBudget.newCounter();
             for (ProviderConfig providerConfig : candidates) {
                 String key = providerConfig.getProviderKey();
                 if (excludedKeys.contains(key)) {
                     continue;
                 }
+                if (attemptBudget.deadlineExceeded(deadlineAt)) {
+                    providerErrors.put("_deadline", "整次采集墙钟预算耗尽");
+                    break;
+                }
+                var circuit = router.circuitStateOf(platform, feature, key);
+                if (circuit == com.sysj.collector.core.circuit.CircuitState.OPEN) {
+                    providerErrors.put(key, "熔断中(OPEN)，跳过");
+                    excludedKeys.add(key);
+                    continue;
+                }
+                if (attemptBudget.attemptsExhausted(attemptsUsed, maxAttempts)) {
+                    providerErrors.put("_budget", "跨候选供应商调用次数耗尽（已用 "
+                            + attemptsUsed.get() + "/" + maxAttempts + "）");
+                    break;
+                }
 
                 AccountHistoryCollectResult result = executeProviderWithSwitch(
-                        request, providerConfig, excludedKeys, providerErrors);
+                        request, providerConfig, excludedKeys, providerErrors,
+                        attemptsUsed, maxAttempts, deadlineAt);
                 if (result != null && result.isSuccess()) {
                     return result;
                 }
@@ -147,7 +170,10 @@ public class AccountHistoryFacade {
             AccountHistoryCollectRequest request,
             ProviderConfig providerConfig,
             Set<String> excludedKeys,
-            Map<String, String> providerErrors) {
+            Map<String, String> providerErrors,
+            AtomicInteger attemptsUsed,
+            int maxAttempts,
+            long deadlineAtMs) {
 
         String key = providerConfig.getProviderKey();
         AccountHistoryProvider provider;
@@ -161,8 +187,9 @@ public class AccountHistoryFacade {
         }
 
         try {
-            CommonEntity<AccountHistoryItem> entity =
-                    pipeline.invoke(request, providerConfig, () -> provider.fetchHistory(request));
+            CommonEntity<AccountHistoryItem> entity = pipeline.invoke(
+                    request, providerConfig, () -> provider.fetchHistory(request),
+                    attemptsUsed, maxAttempts, deadlineAtMs);
             return toResult(request, key, entity);
         } catch (Exception e) {
             log.error("账号历史供应商执行失败，切换: provider={} error={}", key, e.getMessage());
@@ -188,8 +215,9 @@ public class AccountHistoryFacade {
         }
 
         try {
-            CommonEntity<AccountHistoryItem> entity =
-                    pipeline.invoke(request, providerConfig, () -> provider.fetchHistory(request));
+            CommonEntity<AccountHistoryItem> entity = pipeline.invoke(
+                    request, providerConfig, () -> provider.fetchHistory(request),
+                    attemptBudget.newCounter(), attemptBudget.maxAttempts(), attemptBudget.deadlineAtMs());
             return toResult(request, key, entity);
         } catch (ProviderInvocationException e) {
             throw e;

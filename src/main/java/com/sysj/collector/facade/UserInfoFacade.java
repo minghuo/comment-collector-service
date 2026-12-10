@@ -26,6 +26,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * 用户信息采集门面：配置 → 路由 → 管线 → 落库，与 {@link AccountHistoryFacade} 同构。
@@ -39,17 +40,20 @@ public class UserInfoFacade {
     private final ProviderInvocationPipeline pipeline;
     private final ApplicationContext applicationContext;
     private final UserInfoDao userInfoDao;
+    private final CollectAttemptBudget attemptBudget;
 
     public UserInfoFacade(ProviderConfigService configService,
                           DynamicProviderRouter router,
                           ProviderInvocationPipeline pipeline,
                           ApplicationContext applicationContext,
-                          UserInfoDao userInfoDao) {
+                          UserInfoDao userInfoDao,
+                          CollectAttemptBudget attemptBudget) {
         this.configService = configService;
         this.router = router;
         this.pipeline = pipeline;
         this.applicationContext = applicationContext;
         this.userInfoDao = userInfoDao;
+        this.attemptBudget = attemptBudget;
     }
 
     public UserInfoCollectResult collectSync(UserInfoCollectRequest request) {
@@ -95,13 +99,32 @@ public class UserInfoFacade {
 
             Set<String> excludedKeys = new HashSet<>();
             Map<String, String> providerErrors = new LinkedHashMap<>();
+            long deadlineAt = attemptBudget.deadlineAtMs();
+            int maxAttempts = attemptBudget.maxAttempts();
+            AtomicInteger attemptsUsed = attemptBudget.newCounter();
             for (ProviderConfig providerConfig : candidates) {
                 String key = providerConfig.getProviderKey();
                 if (excludedKeys.contains(key)) {
                     continue;
                 }
+                if (attemptBudget.deadlineExceeded(deadlineAt)) {
+                    providerErrors.put("_deadline", "整次采集墙钟预算耗尽");
+                    break;
+                }
+                var circuit = router.circuitStateOf(platform, feature, key);
+                if (circuit == com.sysj.collector.core.circuit.CircuitState.OPEN) {
+                    providerErrors.put(key, "熔断中(OPEN)，跳过");
+                    excludedKeys.add(key);
+                    continue;
+                }
+                if (attemptBudget.attemptsExhausted(attemptsUsed, maxAttempts)) {
+                    providerErrors.put("_budget", "跨候选供应商调用次数耗尽（已用 "
+                            + attemptsUsed.get() + "/" + maxAttempts + "）");
+                    break;
+                }
                 UserInfoCollectResult result = executeProviderWithSwitch(
-                        request, providerConfig, excludedKeys, providerErrors);
+                        request, providerConfig, excludedKeys, providerErrors,
+                        attemptsUsed, maxAttempts, deadlineAt);
                 if (result != null && result.isSuccess()) {
                     return result;
                 }
@@ -117,7 +140,10 @@ public class UserInfoFacade {
             UserInfoCollectRequest request,
             ProviderConfig providerConfig,
             Set<String> excludedKeys,
-            Map<String, String> providerErrors) {
+            Map<String, String> providerErrors,
+            AtomicInteger attemptsUsed,
+            int maxAttempts,
+            long deadlineAtMs) {
 
         String key = providerConfig.getProviderKey();
         UserInfoProvider provider;
@@ -131,8 +157,9 @@ public class UserInfoFacade {
         }
 
         try {
-            CommonEntity<UserInfo> entity =
-                    pipeline.invoke(request, providerConfig, () -> provider.fetchUserInfo(request));
+            CommonEntity<UserInfo> entity = pipeline.invoke(
+                    request, providerConfig, () -> provider.fetchUserInfo(request),
+                    attemptsUsed, maxAttempts, deadlineAtMs);
             return toResult(request, key, entity);
         } catch (Exception e) {
             log.error("用户信息供应商执行失败，切换: provider={} error={}", key, e.getMessage());
@@ -152,8 +179,9 @@ public class UserInfoFacade {
             return UserInfoCollectResult.failed("供应商 Bean 未注册: " + key);
         }
         try {
-            CommonEntity<UserInfo> entity =
-                    pipeline.invoke(request, providerConfig, () -> provider.fetchUserInfo(request));
+            CommonEntity<UserInfo> entity = pipeline.invoke(
+                    request, providerConfig, () -> provider.fetchUserInfo(request),
+                    attemptBudget.newCounter(), attemptBudget.maxAttempts(), attemptBudget.deadlineAtMs());
             return toResult(request, key, entity);
         } catch (ProviderInvocationException e) {
             throw e;
