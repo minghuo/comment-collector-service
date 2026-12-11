@@ -4,6 +4,7 @@ import cn.hutool.core.collection.CollUtil;
 import com.bewilder.parser.CommonParser;
 import com.bewilder.tools.CommonTools;
 import com.sysj.collector.constants.GolaxyConstants;
+import com.sysj.collector.core.provider.support.PlatformUrlIds;
 import com.sysj.collector.core.provider.support.ProviderUrls;
 import com.sysj.collector.core.provider.CommentProvider;
 import com.sysj.collector.core.provider.Capability;
@@ -33,7 +34,7 @@ import java.util.Map;
  *
  * <h3>入参（{@code request.extra}）</h3>
  * <ul>
- *   <li>{@code mid} —— 视频 id；为空时回退 {@code request.targetId}（必填）</li>
+ *   <li>{@code mid} —— 视频 id；为空时从链接解析（含 {@code v.douyin.com} 短链展开）</li>
  *   <li>{@code page} —— 页码，从 1 开始（默认 1）</li>
  *   <li>{@code commentId} —— 父评论 id，传了则采子评论</li>
  * </ul>
@@ -54,7 +55,7 @@ public class DouyinGolaxyCrawlerProvider implements CommentProvider {
     @Override
     public CommonEntity<Comment> fetchComments(CommentCollectRequest request) {
         Map<String, String> extra = request.getExtra() == null ? Map.of() : request.getExtra();
-        String mid = ProviderUrls.resolveMid(extra.get("mid"), request.getFromUrl(), request.getTargetId());
+        String mid = resolveDyMid(extra.get("mid"), request.getFromUrl(), request.getTargetId());
         String commentId = extra.get("commentId");
         int page = Math.max(1, CommonTools.stringToInteger(StringUtils.defaultIfBlank(extra.get("page"), "1")));
         log.info("[dy-golaxy] 采集开始: mid={} commentId={} page={}", mid, commentId, page);
@@ -131,5 +132,12 @@ public class DouyinGolaxyCrawlerProvider implements CommentProvider {
                 .status(CommonStatusEnum.STATUS_ERROR)
                 .msg(message)
                 .build();
+    }
+
+    private static String resolveDyMid(String explicitMid, String fromUrl, String targetId) {
+        String id = PlatformUrlIds.douyin(explicitMid, fromUrl, targetId);
+        return StringUtils.isNotBlank(id)
+                ? id
+                : ProviderUrls.resolveMid(explicitMid, fromUrl, targetId);
     }
 }

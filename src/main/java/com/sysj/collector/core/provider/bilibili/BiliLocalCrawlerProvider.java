@@ -207,7 +207,7 @@ public class BiliLocalCrawlerProvider implements CommentProvider {
         // 礼貌延时已注释（2026-10-26）：节流统一交给管线 RateLimitStage，理由同 signedGet
         // CommonTools.sleep(RandomUtil.randomInt(500, 1000));
         String apiUrl = "https://api.bilibili.com/x/v2/reply/reply?oid=" + oid + "&type=" + type
-                + "&root=" + commentId + "&ps=10&pn=" + page + "&web_location=333.1368";
+                + "&root=" + commentId + "&ps=10&pn=" + page + "&web_location=333.788";
         String result;
         try {
             result = httpUtil.getString(apiUrl);

@@ -35,7 +35,9 @@ import java.util.Map;
  *
  * <h3>入参（{@code request.extra}）</h3>
  * <ul>
- *   <li>{@code videoId} —— 视频 id；为空时回退 {@code request.targetId}（必填）</li>
+ *   <li>{@code videoId} —— 视频 id；为空时回退 {@code request.targetId}（必填）。
+ *       评论上游只接受<strong>数字 mid</strong>；若传入/链接解析出的是 {@code export/xxx}、
+ *       {@code finder-preview/pages/sph?id=} 短 id 等非数字形态，会先走互动量 complete 换 mid。</li>
  *   <li>{@code buffer} —— 上一页返回的 {@code last_buffer}，首次不传</li>
  *   <li>{@code commentId} —— 父评论 id，传了则采该评论的回复</li>
  * </ul>
@@ -59,14 +61,19 @@ public class WechatVideoCommentCrawlerProvider implements CommentProvider {
     @Override
     public CommonEntity<Comment> fetchComments(CommentCollectRequest request) {
         Map<String, String> extra = request.getExtra() == null ? Map.of() : request.getExtra();
-        String videoId = StringUtils.defaultIfBlank(extra.get("videoId"), request.getTargetId());
+        String rawVideoId = StringUtils.defaultIfBlank(extra.get("videoId"), request.getTargetId());
+        String pageUrl = StringUtils.defaultIfBlank(request.getFromUrl(),
+                StringUtils.defaultIfBlank(extra.get("url"), request.getTargetId()));
+        String videoId = WechatVideoIdResolver.resolveNumericVideoId(pageUrl, rawVideoId);
         String commentId = extra.get("commentId");
         String buffer = extra.get("buffer");
 
         if (StringUtils.isBlank(videoId)) {
-            throw new CollectorException("视频号评论采集缺少 videoId（extra.videoId 或 targetId 至少提供一个）");
+            throw new CollectorException(
+                    "视频号评论采集无法得到数字 videoId（链接不支持、视频不存在或互动量解析失败）");
         }
-        log.info("[wechat-video-sy] 视频评论采集: videoId={} commentId={} buffer={}", videoId, commentId, buffer);
+        log.info("[wechat-video-sy] 视频评论采集: videoId={} commentId={} buffer={} url={}",
+                videoId, commentId, buffer, pageUrl);
 
         // 修 R8：video_id/comment_id 来自调用方 extra，必须 URL 编码后再拼 query
         // （last_buffer 原本就已编码，保持同一个编码器）

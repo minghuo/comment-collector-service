@@ -20,6 +20,7 @@ import org.springframework.stereotype.Component;
 import java.util.Comparator;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
@@ -28,7 +29,7 @@ import java.util.stream.Collectors;
  * 供应商调用管线（§9.2，借鉴 B-12/B-19）：把散落在门面里的横切关注点收敛成**显式装饰器链**。
  *
  * <pre>
- * Bulkhead → CircuitBreaker → RateLimit → Retry → Timeout → provider.fetchComments(request)
+ * Bulkhead → CircuitBreaker → Retry → RateLimit → Timeout → provider.fetchComments(request)
  * </pre>
  *
  * <p>装配顺序由各阶段的 {@link ProviderInvocationStage#order()} 决定（小的在外层），
@@ -117,7 +118,48 @@ public class ProviderInvocationPipeline {
      * @throws ProviderInvocationException 任一阶段拒绝或调用失败
      */
     public CommonEntity<Comment> invoke(CommentCollectRequest request, ProviderConfig provider, CommentProvider impl) {
-        InvocationContext ctx = newContext(request, provider);
+        return invoke(request, provider, () -> impl.fetchComments(request));
+    }
+
+    /**
+     * 评论入口：携带跨候选共享的真实尝试计数与整次采集 deadline（RV-003）。
+     */
+    public CommonEntity<Comment> invoke(CommentCollectRequest request, ProviderConfig provider,
+                                        CommentProvider impl,
+                                        AtomicInteger providerAttempts, int maxProviderAttempts,
+                                        long deadlineAtMs) {
+        return invoke(request, provider, () -> impl.fetchComments(request),
+                providerAttempts, maxProviderAttempts, deadlineAtMs);
+    }
+
+    /**
+     * 通用调用入口：任意功能（评论、账号历史，以及后续互动更新等）共用同一条管线。
+     *
+     * <p>与评论入口的唯一差别是"谁来发起调用"：评论入口把 {@link CommentProvider#fetchComments} 包成
+     * {@link Supplier}，账号历史把 {@code AccountHistoryProvider#fetchHistory} 包成 {@link Supplier}，
+     * 之后的 Bulkhead/熔断/限流/重试/限时、成败判定与运行时状态上报**完全一致**，
+     * 不会出现"新功能自己写一套重试"的漂移。
+     *
+     * @param request  请求（只要求实现 {@link PipelineRequest}，提供平台码/功能码）
+     * @param provider 该供应商的 DB 配置
+     * @param call     真正触达供应商的调用（每次重试都会重新执行）
+     * @return 供应商返回的原始结果（已通过统一成败判定）
+     * @throws ProviderInvocationException 任一阶段拒绝或调用失败
+     */
+    public <T> T invoke(PipelineRequest request, ProviderConfig provider, Supplier<T> call) {
+        return invoke(request, provider, call, new AtomicInteger(), 0, Long.MAX_VALUE);
+    }
+
+    /**
+     * 通用调用入口（带跨候选预算）。
+     *
+     * @param providerAttempts    跨候选共享计数器；每次真实触达前 +1
+     * @param maxProviderAttempts 累计上限；&lt;=0 不限制
+     * @param deadlineAtMs        整次采集墙钟截止时刻；TimeoutStage 会把单次超时裁到剩余时间
+     */
+    public <T> T invoke(PipelineRequest request, ProviderConfig provider, Supplier<T> call,
+                        AtomicInteger providerAttempts, int maxProviderAttempts, long deadlineAtMs) {
+        InvocationContext ctx = newContext(request, provider, providerAttempts, maxProviderAttempts, deadlineAtMs);
         long started = System.nanoTime();
         boolean success = false;
         // 供应商代码在限时阶段可能跑在别的线程上，因此这两个必须是跨线程可见的
@@ -125,9 +167,9 @@ public class ProviderInvocationPipeline {
         // -1 = 还没回填（例如超时后被取消，供应商线程来不及写）；0 = 真的亚毫秒
         AtomicLong providerLatencyMs = new AtomicLong(-1L);
         try {
-            CommonEntity<Comment> entity = enabled()
-                    ? runChain(ctx, () -> attempt(ctx, impl, request, attempted, providerLatencyMs))
-                    : attempt(ctx, impl, request, attempted, providerLatencyMs);
+            T entity = enabled()
+                    ? runChain(ctx, () -> attempt(ctx, call, attempted, providerLatencyMs))
+                    : attempt(ctx, call, attempted, providerLatencyMs);
             success = true;
             return entity;
         } finally {
@@ -138,8 +180,9 @@ public class ProviderInvocationPipeline {
             if (attempted.get()) {
                 router.markProviderOutcome(ctx.platformCode(), ctx.featureCode(), provider, latencyMs, success);
                 if (log.isDebugEnabled()) {
-                    log.debug("供应商调用结果: key={} success={} provider={}ms chain={}ms",
-                            ctx.supplierKey(), success, providerMs, chainMs);
+                    log.debug("供应商调用结果: key={} success={} provider={}ms chain={}ms attempts={}/{}",
+                            ctx.supplierKey(), success, providerMs, chainMs,
+                            ctx.providerAttemptsUsed(), maxProviderAttempts);
                 }
             } else {
                 log.debug("未触达供应商，跳过运行时状态上报: key={} 原因={}", ctx.supplierKey(),
@@ -159,14 +202,19 @@ public class ProviderInvocationPipeline {
      * <p>代价：确定性的业务失败（例如"链接不支持"）也会被重试 {@code max_retry} 次。
      * 调参建议见文档 §9.5：对失败多为确定性的供应商，把 {@code max_retry} 配小或配 0。
      */
-    private CommonEntity<Comment> attempt(InvocationContext ctx, CommentProvider impl,
-                                          CommentCollectRequest request, AtomicBoolean attempted,
-                                          AtomicLong providerLatencyMs) {
+    private <T> T attempt(InvocationContext ctx, Supplier<T> call, AtomicBoolean attempted,
+                          AtomicLong providerLatencyMs) {
+        if (!ctx.tryConsumeProviderAttempt()) {
+            // NonRetryable：避免 RetryStage 对已耗尽预算反复空转
+            throw new NonRetryableProviderException(ctx.providerKey(),
+                    "跨候选供应商调用次数已耗尽（已用 "
+                            + ctx.providerAttemptsUsed() + "/" + ctx.maxProviderAttempts() + "）");
+        }
         attempted.set(true);
         long started = System.nanoTime();
-        CommonEntity<Comment> entity;
+        T entity;
         try {
-            entity = impl.fetchComments(request);
+            entity = call.get();
         } finally {
             // 只计"真正打到供应商"的那一段（供应商内部的重试与翻页都算在内），
             // 不含外层的排队、限流等待与退避 sleep
@@ -182,13 +230,21 @@ public class ProviderInvocationPipeline {
      * <p>解析口径与 §9.5 一致：{@code providers[].timeout_ms} 优先，缺失取全局；
      * {@code max_concurrency} 同理，且 {@code 0} 被当作"不限"而不是"默认值"（可显式关掉 Bulkhead）。
      */
-    public InvocationContext newContext(CommentCollectRequest request, ProviderConfig provider) {
+    public InvocationContext newContext(PipelineRequest request, ProviderConfig provider) {
+        return newContext(request, provider, new AtomicInteger(), 0, Long.MAX_VALUE);
+    }
+
+    public InvocationContext newContext(PipelineRequest request, ProviderConfig provider,
+                                        AtomicInteger providerAttempts, int maxProviderAttempts,
+                                        long deadlineAtMs) {
         Long configuredTimeout = provider.getTimeoutMs();
         long timeout = configuredTimeout != null ? configuredTimeout : defaultTimeoutMs();
         Integer configuredConcurrency = provider.getMaxConcurrency();
         int maxConcurrency = configuredConcurrency != null ? configuredConcurrency : defaultMaxConcurrency();
         return new InvocationContext(request, request.getPlatformCode(), request.getFeatureCode(),
-                provider, timeout, maxConcurrency, Math.max(0, provider.getMaxRetry()));
+                provider, timeout, maxConcurrency, Math.max(0, provider.getMaxRetry()),
+                providerAttempts == null ? new AtomicInteger() : providerAttempts,
+                maxProviderAttempts, deadlineAtMs);
     }
 
     /** 按 order 由外到内装配并执行。 */
@@ -213,10 +269,18 @@ public class ProviderInvocationPipeline {
      * {@link NonRetryableProviderException}，由 {@code RetryStage} 直接上抛、不占重试次数、
      * 不重复消耗供应商 DPS 配额。
      */
-    private void validate(InvocationContext ctx, CommonEntity<Comment> entity) {
-        if (entity == null) {
+    /**
+     * 统一的结果判定。评论与账号历史等不同功能共用同一条链，因此只依赖
+     * {@link CommonEntity} 的公共语义；非 CommonEntity 视为供应商实现错误。
+     */
+    private void validate(InvocationContext ctx, Object result) {
+        if (result == null) {
             throw new ProviderInvocationException(ctx.providerKey(),
                     "供应商 [" + ctx.providerKey() + "] 返回 null");
+        }
+        if (!(result instanceof CommonEntity<?> entity)) {
+            throw new ProviderInvocationException(ctx.providerKey(),
+                    "供应商 [" + ctx.providerKey() + "] 返回类型非法: " + result.getClass().getName());
         }
         if (entity.getStatus() != CommonStatusEnum.STATUS_SUCCESS) {
             String detail = "供应商 [" + ctx.providerKey() + "] 返回失败状态: " + entity.getStatus()

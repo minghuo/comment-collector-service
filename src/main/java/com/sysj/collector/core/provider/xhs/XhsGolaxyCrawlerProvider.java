@@ -4,6 +4,7 @@ import cn.hutool.core.collection.CollUtil;
 import com.bewilder.parser.CommonParser;
 import com.bewilder.tools.CommonTools;
 import com.sysj.collector.constants.GolaxyConstants;
+import com.sysj.collector.core.provider.support.PlatformUrlIds;
 import com.sysj.collector.core.provider.support.ProviderUrls;
 import com.sysj.collector.core.provider.CommentProvider;
 import com.sysj.collector.core.provider.Capability;
@@ -54,7 +55,7 @@ public class XhsGolaxyCrawlerProvider implements CommentProvider {
     @Override
     public CommonEntity<Comment> fetchComments(CommentCollectRequest request) {
         Map<String, String> extra = request.getExtra() == null ? Map.of() : request.getExtra();
-        String mid = ProviderUrls.resolveMid(extra.get("mid"), request.getFromUrl(), request.getTargetId());
+        String mid = resolveXhsMid(extra.get("mid"), request.getFromUrl(), request.getTargetId());
         String commentId = extra.get("commentId");
         String cursor = extra.get("cursor");
         log.info("[xhs-golaxy] 采集开始: mid={} commentId={} cursor={}", mid, commentId, cursor);
@@ -135,5 +136,12 @@ public class XhsGolaxyCrawlerProvider implements CommentProvider {
                 .status(CommonStatusEnum.STATUS_ERROR)
                 .msg(message)
                 .build();
+    }
+
+    private static String resolveXhsMid(String explicitMid, String fromUrl, String targetId) {
+        String id = PlatformUrlIds.xhs(explicitMid, fromUrl, targetId);
+        return StringUtils.isNotBlank(id)
+                ? id
+                : ProviderUrls.resolveMid(explicitMid, fromUrl, targetId);
     }
 }

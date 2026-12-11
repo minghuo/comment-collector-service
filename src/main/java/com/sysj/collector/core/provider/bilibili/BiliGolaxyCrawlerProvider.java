@@ -6,6 +6,7 @@ import com.bewilder.tools.CommonTools;
 import com.sysj.collector.constants.GolaxyConstants;
 import com.sysj.collector.core.provider.support.ProviderUrls;
 import com.sysj.collector.core.provider.CommentProvider;
+import com.sysj.collector.core.router.ShortLinkExpander;
 import com.sysj.collector.core.provider.Capability;
 import com.sysj.collector.core.provider.ProviderCapability;
 import com.sysj.collector.core.provider.ProviderMeta;
@@ -54,7 +55,10 @@ public class BiliGolaxyCrawlerProvider implements CommentProvider {
     @Override
     public CommonEntity<Comment> fetchComments(CommentCollectRequest request) {
         Map<String, String> extra = request.getExtra() == null ? Map.of() : request.getExtra();
-        String mid = ProviderUrls.resolveMid(extra.get("mid"), request.getFromUrl(), request.getTargetId());
+        // b23.tv 等短链先展开，再取路径末段作为 BV/av
+        String mid = ProviderUrls.resolveMid(extra.get("mid"),
+                ShortLinkExpander.expand(request.getFromUrl()),
+                ShortLinkExpander.expand(request.getTargetId()));
         String commentId = extra.get("commentId");
         String cursor = extra.get("cursor");
         log.info("[bili-golaxy] 采集开始: mid={} commentId={} cursor={}", mid, commentId, cursor);

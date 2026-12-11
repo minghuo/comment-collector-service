@@ -4,7 +4,7 @@
 
 - 技术栈：Spring Boot 3.4.5 / Java 21 / MongoDB（`comment_task`）/ Redis（db5）
 - 监听：`8075`，context-path `/comment-collector`，健康检查 `GET /comment-collector/api/health`
-- 权威设计文档：[docs/评论采集中间服务-总体设计文档.md](docs/评论采集中间服务-总体设计文档.md)（当前 v3.6）
+- 权威设计文档：[docs/评论采集中间服务-总体设计文档.md](docs/评论采集中间服务-总体设计文档.md)（当前 v4.0）
 
 ---
 
@@ -17,23 +17,22 @@ flowchart TD
     A["上游业务系统<br/>auto-task-web / 手工调用"] -->|"POST /api/tasks<br/>platform + function + links + requestParams"| B{"参数与幂等校验"}
     B -->|"不合法"| B1["返回 400<br/>不落库"]
     B -->|"合法 / 命中 idempotencyKey"| C["落库 master_task<br/>status = PENDING"]
-    C -->|"入队：high / low 双层队列"| D["优先级队列<br/>按 userTier 与任务类型排序"]
-    D --> E["消费者取任务<br/>master_task -> RUNNING"]
-    E --> F["按链接拆子任务 sub_task<br/>识别平台与目标 id"]
-    F --> G{"链接是否可识别"}
-    G -->|"否"| G1["该链接标记 FAILED<br/>记录 error_message"]
-    G -->|"是"| H["按 platform + function 路由供应商<br/>候选按 priority 排序"]
-    H --> I["调用管线执行采集<br/>限流 / 熔断 / 重试 / 超时 / 并发舱"]
+    C -->|"创建时即拆 sub_task<br/>并入 Redis Stream"| D["master_task -> ACTIVE<br/>HIGH / LOW 双流按优先级"]
+    D --> E["AsyncTaskConsumer 出队<br/>sub_task -> RUNNING"]
+    E --> F{"链接是否可识别"}
+    F -->|"否"| F1["该链接标记 FAILED<br/>记录 error_message"]
+    F -->|"是"| H["按 platform + function 路由供应商<br/>候选按 priority 排序"]
+    H --> I["调用管线执行采集<br/>Bulkhead / 熔断 / 重试 / 限流 / 超时"]
     I --> J{"供应商返回"}
     J -->|"成功，还有下一页"| K["按游标翻页继续采<br/>累计 comments"]
     K --> I
     J -->|"成功且无下一页"| L["评论写入 comment 集合<br/>sub_task -> SUCCESS"]
     J -->|"失败且还有候选"| H
-    J -->|"失败且候选用尽"| M["sub_task -> FAILED<br/>按 max_retry 重投"]
+    J -->|"失败且候选用尽"| M["sub_task -> FAILED<br/>或 RETRYING 按 max_retry 重投"]
     M -->|"重投次数未耗尽"| N["延迟后重新入队"]
     N --> H
     L --> O{"全部子任务终态"}
-    G1 --> O
+    F1 --> O
     M -->|"重投已耗尽"| O
     O -->|"否"| E
     O -->|"是"| P["汇总 master_task<br/>COMPLETED / PARTIAL / FAILED"]
@@ -70,12 +69,12 @@ sequenceDiagram
 
     U->>C: POST /api/tasks
     C->>T: 校验 + 幂等检查
-    T->>D: 写 master_task (PENDING)
-    T->>Q: 入队
+    T->>D: 写 master_task (PENDING→ACTIVE) + sub_tasks
+    T->>Q: 各 sub_task 入 Redis Stream
     T-->>U: 200 {masterTaskId}
     Q->>W: 出队
-    W->>D: master_task -> RUNNING
-    W->>F: collect(links, 约束)
+    W->>D: sub_task -> RUNNING
+    W->>F: collect(单链接, 约束)
     F->>R: 选供应商
     R-->>F: 候选列表
     F->>P: 调用一次
@@ -242,7 +241,7 @@ curl http://127.0.0.1:8075/comment-collector/api/health
 
 | 文档 | 内容 |
 |---|---|
-| [总体设计文档](docs/评论采集中间服务-总体设计文档.md) | 唯一权威：需求、架构、数据模型、接口、缺陷登记、演进计划（v3.6） |
+| [总体设计文档](docs/评论采集中间服务-总体设计文档.md) | 唯一权威：需求、架构、数据模型、接口、缺陷登记、演进计划（v4.0） |
 | [接口使用文档](docs/评论采集中间服务-接口使用文档.md) | 调用方接入说明与字段定义 |
 | [Linux 部署运维文档](docs/评论采集中间服务-Linux部署运维文档.md) | 部署、配置、排障 |
 | [压测与容量基线方案](docs/评论采集中间服务-压测与容量基线方案.md) | 容量评估与压测方法 |

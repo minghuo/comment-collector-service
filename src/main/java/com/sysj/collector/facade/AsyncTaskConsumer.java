@@ -6,9 +6,15 @@ import com.sysj.collector.domain.document.SubTask;
 import com.sysj.collector.domain.document.TaskStatuses;
 import com.sysj.collector.domain.service.SystemConfigService;
 import com.sysj.collector.metrics.TaskMetrics;
+import com.sysj.collector.core.provider.support.AccountHistoryKeys;
+import com.sysj.collector.core.provider.support.UserInfoKeys;
+import com.sysj.collector.model.AccountHistoryCollectRequest;
+import com.sysj.collector.model.AccountHistoryCollectResult;
 import com.sysj.collector.model.CommentCollectRequest;
 import com.sysj.collector.model.CommentCollectResult;
 import com.sysj.collector.model.QueuedTask;
+import com.sysj.collector.model.UserInfoCollectRequest;
+import com.sysj.collector.model.UserInfoCollectResult;
 import com.sysj.collector.exception.QueueFullException;
 import jakarta.annotation.PostConstruct;
 import jakarta.annotation.PreDestroy;
@@ -86,8 +92,18 @@ public class AsyncTaskConsumer {
     /** 上次真正执行接管扫描的时刻（毫秒），用于动态间隔判定。 */
     private final AtomicLong lastClaimSweepAt = new AtomicLong(0);
 
+    /** 处理期心跳间隔（毫秒）：续租 Mongo lease + 自 XCLAIM 重置 idle。 */
+    @Value("${collector.queue.processing-heartbeat-ms:30000}")
+    private long processingHeartbeatMs;
+
+    /** 执行租约 TTL（毫秒）；心跳周期应明显小于该值。 */
+    @Value("${collector.queue.execution-lease-ms:120000}")
+    private long executionLeaseMs;
+
     private final RedisTaskStream taskStream;
     private final CommentCollectionFacade facade;
+    private final AccountHistoryFacade accountHistoryFacade;
+    private final UserInfoFacade userInfoFacade;
     private final TaskResultListener taskResultListener;
     private final SubTaskDao subTaskDao;
     private final TaskMetrics taskMetrics;
@@ -95,11 +111,14 @@ public class AsyncTaskConsumer {
     private final RedisHealthMonitor redisHealth;
 
     private ExecutorService consumerExecutor;
+    private ExecutorService heartbeatExecutor;
     private String consumerName;
     private volatile boolean running = true;
 
     public AsyncTaskConsumer(RedisTaskStream taskStream,
                              CommentCollectionFacade facade,
+                             AccountHistoryFacade accountHistoryFacade,
+                             UserInfoFacade userInfoFacade,
                              TaskResultListener taskResultListener,
                              SubTaskDao subTaskDao,
                              TaskMetrics taskMetrics,
@@ -107,6 +126,8 @@ public class AsyncTaskConsumer {
                              RedisHealthMonitor redisHealth) {
         this.taskStream = taskStream;
         this.facade = facade;
+        this.accountHistoryFacade = accountHistoryFacade;
+        this.userInfoFacade = userInfoFacade;
         this.taskResultListener = taskResultListener;
         this.subTaskDao = subTaskDao;
         this.taskMetrics = taskMetrics;
@@ -127,17 +148,24 @@ public class AsyncTaskConsumer {
             t.setDaemon(false);
             return t;
         });
+        this.heartbeatExecutor = Executors.newCachedThreadPool(r -> {
+            Thread t = new Thread(r, "collector-heartbeat-" + System.nanoTime());
+            t.setDaemon(true);
+            return t;
+        });
         for (int i = 0; i < threads; i++) {
             consumerExecutor.submit(this::consumeLoop);
         }
-        log.info("Redis Stream 消费者已启动: consumer={} threads={} blockMs={} claimMinIdle={}ms（claimMinIdle/扫描条数/扫描间隔可用 system_config 热覆盖）",
-                consumerName, threads, blockMs, claimMinIdleMs());
+        log.info("Redis Stream 消费者已启动: consumer={} threads={} blockMs={} claimMinIdle={}ms heartbeat={}ms"
+                        + "（claimMinIdle/扫描条数/扫描间隔可用 system_config 热覆盖）",
+                consumerName, threads, blockMs, claimMinIdleMs(), processingHeartbeatMs);
     }
 
     @PreDestroy
     public void shutdown() {
         running = false;
         consumerExecutor.shutdown();
+        heartbeatExecutor.shutdownNow();
         try {
             if (!consumerExecutor.awaitTermination(10, TimeUnit.SECONDS)) {
                 log.warn("消费者停止超时：未确认消息将留在 PEL，由 XCLAIM 接管或下次启动后的 pending 清扫接管");
@@ -302,8 +330,19 @@ public class AsyncTaskConsumer {
                 return;
             }
 
-            // 执行 + 回写
-            executeAndReport(request);
+            // fencing：夺取执行租约，抬高 leaseToken；旧持有者终态/续租全部失败
+            long leaseTtl = Math.max(processingHeartbeatMs * 3, executionLeaseMs);
+            long fence = subTaskDao.stealLease(request.getSubTaskId(), consumerName, leaseTtl);
+            if (fence < 0) {
+                log.debug("夺取租约失败（已终态），确认跳过: subTaskId={}", request.getSubTaskId());
+                taskStream.ackAndDelete(tier, id);
+                return;
+            }
+            request.setLeaseToken(fence);
+            request.setLeaseOwner(consumerName);
+
+            // 执行 + 回写（处理期心跳：续租 + 自 XCLAIM 重置 idle）
+            runWithHeartbeat(request.getSubTaskId(), fence, tier, id, () -> executeAndReport(request));
             taskStream.ackAndDelete(tier, id);
         } catch (Exception e) {
             // 不确认：留 PEL，等 XCLAIM（claim-min-idle-ms 后）或下次 pending 清扫重投
@@ -315,11 +354,66 @@ public class AsyncTaskConsumer {
     }
 
     /**
+     * 在执行期间周期性续租：Mongo leaseToken 匹配才延长；并自 XCLAIM 重置 Stream idle。
+     * 续租失败（租约被 steal）时停止心跳，终态写入会因 fencing 失败而丢弃。
+     */
+    private void runWithHeartbeat(String subTaskId, long leaseToken, String tier, RecordId recordId,
+                                  HeartbeatWork work) throws Exception {
+        java.util.concurrent.atomic.AtomicBoolean alive = new java.util.concurrent.atomic.AtomicBoolean(true);
+        long leaseTtl = Math.max(processingHeartbeatMs * 3, executionLeaseMs);
+        java.util.concurrent.Future<?> heartbeat = heartbeatExecutor.submit(() -> {
+            while (alive.get() && running) {
+                try {
+                    Thread.sleep(Math.max(5_000L, processingHeartbeatMs));
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    return;
+                }
+                if (!alive.get()) {
+                    return;
+                }
+                try {
+                    if (!subTaskDao.renewLease(subTaskId, consumerName, leaseToken, leaseTtl)) {
+                        log.warn("执行租约续租失败（可能已被接管）: subTaskId={} token={}",
+                                subTaskId, leaseToken);
+                        return;
+                    }
+                    // minIdle=0：把自己名下条目再 claim 一次，重置 idle，防止他实例 XCLAIM
+                    taskStream.claim(tier, consumerName, 0L, List.of(recordId));
+                } catch (Exception e) {
+                    log.debug("处理期心跳失败(忽略): subTaskId={} error={}", subTaskId, e.getMessage());
+                }
+            }
+        });
+        try {
+            work.run();
+        } finally {
+            alive.set(false);
+            heartbeat.cancel(true);
+        }
+    }
+
+    @FunctionalInterface
+    private interface HeartbeatWork {
+        void run() throws Exception;
+    }
+
+    /**
      * 执行一次采集并回写结果（流内消息与本地兜底任务共用）。
      *
      * @throws Exception 结果回写失败（调用方决定重投策略；执行异常已收敛为 error 参数）
      */
     private void executeAndReport(CommentCollectRequest request) throws Exception {
+        // 账号历史与评论共用 master_task/sub_task 与结果回写契约，按 featureCode 分流执行体；
+        // 回写与指标统计保持完全一致的语义，避免两条链路的状态机/计数出现分叉。
+        if (AccountHistoryKeys.isAccountHistory(request.getFeatureCode())) {
+            executeAccountHistoryAndReport(request);
+            return;
+        }
+        if (UserInfoKeys.isUserInfo(request.getFeatureCode())) {
+            executeUserInfoAndReport(request);
+            return;
+        }
         CommentCollectResult result = null;
         Throwable error = null;
         try {
@@ -328,6 +422,50 @@ public class AsyncTaskConsumer {
             error = e;
             log.error("异步采集执行异常: subTaskId={} error={}", request.getSubTaskId(), e.getMessage(), e);
         }
+        taskResultListener.onSubTaskOutcome(request, result, error);
+        if (result != null && result.isSuccess()) {
+            taskMetrics.recordTaskCompleted();
+        } else {
+            taskMetrics.recordTaskFailed();
+        }
+    }
+
+    /**
+     * 账号历史分支：执行一页账号历史采集并回写结果。
+     *
+     * <p>结果在回写前统一转成 {@link CommentCollectResult}——子任务状态机、翻页续采、
+     * 主任务计数与业务回调都只认这一个契约，账号历史不需要复制它们。
+     */
+    private void executeAccountHistoryAndReport(CommentCollectRequest request) throws Exception {
+        AccountHistoryCollectResult historyResult = null;
+        Throwable error = null;
+        try {
+            historyResult = accountHistoryFacade.doCollect(AccountHistoryCollectRequest.from(request));
+        } catch (Exception e) {
+            error = e;
+            log.error("异步账号历史采集执行异常: subTaskId={} feature={} error={}",
+                    request.getSubTaskId(), request.getFeatureCode(), e.getMessage(), e);
+        }
+        CommentCollectResult result = historyResult == null ? null : historyResult.toCommentCollectResult();
+        taskResultListener.onSubTaskOutcome(request, result, error);
+        if (result != null && result.isSuccess()) {
+            taskMetrics.recordTaskCompleted();
+        } else {
+            taskMetrics.recordTaskFailed();
+        }
+    }
+
+    private void executeUserInfoAndReport(CommentCollectRequest request) throws Exception {
+        UserInfoCollectResult infoResult = null;
+        Throwable error = null;
+        try {
+            infoResult = userInfoFacade.doCollect(UserInfoCollectRequest.from(request));
+        } catch (Exception e) {
+            error = e;
+            log.error("异步用户信息采集执行异常: subTaskId={} feature={} error={}",
+                    request.getSubTaskId(), request.getFeatureCode(), e.getMessage(), e);
+        }
+        CommentCollectResult result = infoResult == null ? null : infoResult.toCommentCollectResult();
         taskResultListener.onSubTaskOutcome(request, result, error);
         if (result != null && result.isSuccess()) {
             taskMetrics.recordTaskCompleted();

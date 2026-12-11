@@ -35,6 +35,25 @@ public class CommonConfig {
         CommonConfig.interactApiUrl = interactApiUrl;
     }
 
+    /**
+     * 评论侧专用互动量账号（默认 {@code 6b0927990a802fa1a9097ea3} / {@code comment-midder}）。
+     * 该账号在互动量侧优先级更高，与业务 INTERACT 配额隔离，避免互动量堵塞拖死评论采集
+     * （视频号非数字 id → 数字 mid 等场景）。
+     */
+    public static String interactCommentUid;
+    @Value("${interact.comment.uid:6b0927990a802fa1a9097ea3}")
+    public void setInteractCommentUid(String interactCommentUid) {
+        log.info("interact.comment.uid is {}", interactCommentUid);
+        CommonConfig.interactCommentUid = interactCommentUid;
+    }
+
+    public static String interactCommentUsername;
+    @Value("${interact.comment.username:comment-midder}")
+    public void setInteractCommentUsername(String interactCommentUsername) {
+        log.info("interact.comment.username is {}", interactCommentUsername);
+        CommonConfig.interactCommentUsername = interactCommentUsername;
+    }
+
     public static String syBaseUrl;
     @Value("${sy.base.url}")
     public void setSyBaseUrl(String syBaseUrl){

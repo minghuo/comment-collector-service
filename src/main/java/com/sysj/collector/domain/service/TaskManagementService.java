@@ -3,6 +3,7 @@ package com.sysj.collector.domain.service;
 
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.sysj.collector.core.router.ShortLinkExpander;
 import com.sysj.collector.domain.document.MasterTask;
 import com.sysj.collector.domain.document.SubTask;
 import com.sysj.collector.domain.document.TaskStatuses;
@@ -67,6 +68,7 @@ public class TaskManagementService implements TaskResultListener {
     private final CommentCollectionFacade collectionFacade;
     private final TaskCallbackService taskCallbackService;
     private final SystemConfigService systemConfigService;
+    private final UserInflightQuotaService userInflightQuotaService;
     private final ObjectMapper objectMapper;
 
     /** 子任务级重投次数上限**默认值**（system_config 同名键可覆盖；管线内的供应商级重试次数另算）。 */
@@ -145,11 +147,14 @@ public class TaskManagementService implements TaskResultListener {
         //    必须在落库之前：否则拒绝时会留下"主任务已建、子任务拆了一半"的脏数据。
         //    必须整批预留：部分受理对调用方毫无意义（既没拿到 503、也无法整批重试）。
         int slotsNeeded = Math.max(1, cmd.getLinks() == null ? 1 : cmd.getLinks().size());
+        userInflightQuotaService.reserve(cmd.getUserId(), slotsNeeded);
+        int userSlotsUnused = slotsNeeded;
         collectionFacade.reserveCapacity(slotsNeeded);
         int slotsUnused = slotsNeeded;
         try {
             MasterTask masterTask = doCreateMasterTask(cmd, slotsNeeded);
             slotsUnused -= masterTask.getTotalLinks();
+            userSlotsUnused -= masterTask.getTotalLinks();
             return masterTask;
         } catch (DuplicateKeyException dke) {
             // 并发同 key 提交被唯一索引兜底拦截：回查已建成的那条返回（幂等语义优先于报错）
@@ -165,6 +170,7 @@ public class TaskManagementService implements TaskResultListener {
         } finally {
             // 归还没被任何一个子任务消费掉的预留名额（links 去重减少的名额也在这里归还）
             collectionFacade.releaseCapacity(slotsUnused);
+            userInflightQuotaService.release(cmd.getUserId(), userSlotsUnused);
         }
     }
 
@@ -175,10 +181,11 @@ public class TaskManagementService implements TaskResultListener {
      */
     private MasterTask doCreateMasterTask(TaskCreateCommand cmd, int reservedSlots) {
 
-        // 0.5 链接去重（保序）：同一主任务内重复链接只建一个子任务，
-        //     与 sub_task (master_task_id, link) 唯一索引对齐；多预留的名额由调用方 finally 归还
+        // 0.5 短链展开 + 去重（保序）：同一主任务内重复链接只建一个子任务，
+        //     与 sub_task (master_task_id, link) 唯一索引对齐；多预留的名额由调用方 finally 归还。
+        //     显式平台建任务也会走到这里，故 v.douyin.com / b23.tv 等在入库前展开，供 mid 解析。
         List<String> dedupedLinks = new ArrayList<>(new LinkedHashSet<>(
-                cmd.getLinks() == null ? List.of() : cmd.getLinks()));
+                expandLinks(cmd.getLinks())));
 
         // 1. 创建主任务
         MasterTask masterTask = new MasterTask();
@@ -315,6 +322,13 @@ public class TaskManagementService implements TaskResultListener {
             if (markSubTaskFailed(subTask, "服务繁忙：异步队列已满，请稍后重试")) {
                 recordOutcomeAndFinish(masterTask.getId(), false);
             }
+        } catch (Exception e) {
+            // CAS 已置 RUNNING 但入队失败（非容量满）：必须收回，禁止留下无消息的 RUNNING 墓碑。
+            log.error("子任务入队异常，收回 RUNNING: subTaskId={} error={}",
+                    subTask.getId(), e.getMessage(), e);
+            if (markSubTaskFailed(subTask, "入队失败: " + e.getMessage())) {
+                recordOutcomeAndFinish(masterTask.getId(), false);
+            }
         }
     }
 
@@ -343,6 +357,14 @@ public class TaskManagementService implements TaskResultListener {
         } catch (QueueFullException qfe) {
             log.info("重投被队列拒绝，推迟到下次扫描: subTaskId={} retryCount={} 推迟{}ms",
                     subTask.getId(), subTask.getRetryCount(), queueRescheduleMs);
+            subTaskDao.markRetryingFromRunning(subTask.getId(),
+                    Instant.now().plusMillis(Math.max(1000, queueRescheduleMs)));
+            subTask.setStatus(ST_RETRYING);
+            subTask.setNextExecuteTime(Instant.now().plusMillis(Math.max(1000, queueRescheduleMs)));
+        } catch (Exception e) {
+            // 与首投一致：领取后入队失败必须推回 RETRYING，避免 RUNNING 悬挂。
+            log.error("重投入队异常，推回 RETRYING: subTaskId={} error={}",
+                    subTask.getId(), e.getMessage(), e);
             subTaskDao.markRetryingFromRunning(subTask.getId(),
                     Instant.now().plusMillis(Math.max(1000, queueRescheduleMs)));
             subTask.setStatus(ST_RETRYING);
@@ -392,7 +414,8 @@ public class TaskManagementService implements TaskResultListener {
      */
     @Override
     public void onSubTaskOutcome(CommentCollectRequest request, CommentCollectResult result, Throwable error) {
-        applySubTaskResult(request.getTaskId(), request.getSubTaskId(), result, error);
+        applySubTaskResult(request.getTaskId(), request.getSubTaskId(), result, error,
+                request.getLeaseToken(), request.getLeaseOwner(), request.getUserId());
     }
 
     /**
@@ -400,7 +423,8 @@ public class TaskManagementService implements TaskResultListener {
      * 可重投则置 RETRYING 等待扫描，否则落 FAILED。终态时原子收敛主任务计数。
      */
     private void applySubTaskResult(String masterTaskId, String subTaskId,
-                                    CommentCollectResult result, Throwable ex) {
+                                    CommentCollectResult result, Throwable ex,
+                                    Long leaseToken, String leaseOwner, String userId) {
         SubTask subTask = subTaskDao.findById(subTaskId).orElse(null);
         if (subTask == null) {
             log.warn("子任务已不存在，跳过回写: subTaskId={}", subTaskId);
@@ -409,9 +433,11 @@ public class TaskManagementService implements TaskResultListener {
 
         if (ex == null && result != null && result.isSuccess()) {
             boolean first = subTaskDao.markTerminalIfFirst(subTaskId, ST_SUCCESS,
-                    result.getProviderUsed(), buildResultSummary(result), null);
+                    result.getProviderUsed(), buildResultSummary(result), null,
+                    leaseToken, leaseOwner);
             if (!first) {
-                log.debug("子任务已是终态，重复投递幂等跳过: subTaskId={}", subTaskId);
+                log.debug("子任务已是终态或租约不匹配，跳过: subTaskId={} leaseToken={}",
+                        subTaskId, leaseToken);
                 return;
             }
 
@@ -430,7 +456,7 @@ public class TaskManagementService implements TaskResultListener {
                         masterTaskId, subTaskId, e.getMessage(), e);
             }
 
-            recordOutcomeAndFinish(masterTaskId, true);
+            recordOutcomeAndFinish(masterTaskId, true, resolveUserId(userId, masterTaskId));
             return;
         }
 
@@ -439,15 +465,22 @@ public class TaskManagementService implements TaskResultListener {
                 : (result == null ? "无返回结果" : result.getErrorMessage());
 
         if (SubTaskRetryPolicy.shouldRetry(subTask.getRetryCount(), subTask.getMaxRetry(), errorMessage)) {
-            scheduleRetry(subTask, errorMessage);
+            scheduleRetry(subTask, errorMessage, leaseToken, leaseOwner);
             return;
         }
 
-        if (markSubTaskFailed(subTask, errorMessage)) {
-            recordOutcomeAndFinish(masterTaskId, false);
+        if (markSubTaskFailed(subTask, errorMessage, leaseToken, leaseOwner)) {
+            recordOutcomeAndFinish(masterTaskId, false, resolveUserId(userId, masterTaskId));
         } else {
-            log.debug("子任务已是终态，重复投递幂等跳过: subTaskId={}", subTaskId);
+            log.debug("子任务已是终态或租约不匹配，跳过: subTaskId={}", subTaskId);
         }
+    }
+
+    private String resolveUserId(String fromRequest, String masterTaskId) {
+        if (fromRequest != null && !fromRequest.isBlank()) {
+            return fromRequest;
+        }
+        return masterTaskDao.findById(masterTaskId).map(MasterTask::getUserId).orElse(null);
     }
 
     /**
@@ -480,6 +513,14 @@ public class TaskManagementService implements TaskResultListener {
             return;
         }
 
+        try {
+            userInflightQuotaService.reserve(masterTask.getUserId(), 1);
+        } catch (QueueFullException qfe) {
+            log.warn("续采被用户在途配额拒绝: masterTaskId={} userId={} size={}/{}",
+                    masterTask.getId(), masterTask.getUserId(), qfe.getQueueSize(), qfe.getQueueCapacity());
+            return;
+        }
+
         SubTask continuation = new SubTask();
         continuation.setId(generateSubTaskId());
         continuation.setMasterTaskId(masterTask.getId());
@@ -492,11 +533,29 @@ public class TaskManagementService implements TaskResultListener {
         continuation.setPageCursor(next.get());
         continuation.setCreateTime(Instant.now());
         continuation.setUpdateTime(Instant.now());
-        subTaskDao.save(continuation);
+        try {
+            // 唯一键 (master_task_id, link, page_count) 防并发重复续采；
+            // 先落子任务再用 $max 抬总数：与对账交错时也不会重复 +1。
+            subTaskDao.save(continuation);
+        } catch (DuplicateKeyException dke) {
+            userInflightQuotaService.release(masterTask.getUserId(), 1);
+            log.info("续采子任务已存在，跳过: masterTaskId={} link={} pageCount={}",
+                    masterTask.getId(), parent.getLink(), parentDepth + 1);
+            return;
+        } catch (org.springframework.dao.DuplicateKeyException dke) {
+            userInflightQuotaService.release(masterTask.getUserId(), 1);
+            log.info("续采子任务已存在，跳过: masterTaskId={} link={} pageCount={}",
+                    masterTask.getId(), parent.getLink(), parentDepth + 1);
+            return;
+        } catch (RuntimeException e) {
+            userInflightQuotaService.release(masterTask.getUserId(), 1);
+            throw e;
+        }
 
-        masterTaskDao.incTotalLinks(masterTask.getId(), 1);
-        log.info("自动翻页续采: parent={} → child={} pageCount={} cursor={}",
-                parent.getId(), continuation.getId(), parentDepth + 1, next.get());
+        long actual = subTaskDao.countByMasterTaskId(masterTask.getId());
+        masterTaskDao.raiseTotalLinksTo(masterTask.getId(), (int) actual);
+        log.info("自动翻页续采: parent={} → child={} pageCount={} cursor={} totalLinks>={}",
+                parent.getId(), continuation.getId(), parentDepth + 1, next.get(), actual);
 
         submitSubTask(masterTask, continuation, false);
     }
@@ -525,14 +584,16 @@ public class TaskManagementService implements TaskResultListener {
      * 置为 RETRYING 并计算下次执行时间（指数退避）。不计入主任务失败数 ——
      * 只有终态（SUCCESS/FAILED）才计，否则重试路径会重复计数。
      */
-    private void scheduleRetry(SubTask subTask, String errorMessage) {
+    private void scheduleRetry(SubTask subTask, String errorMessage,
+                               Long leaseToken, String leaseOwner) {
         int nextRetry = subTask.getRetryCount() + 1;
         long delay = SubTaskRetryPolicy.backoffDelayMs(nextRetry, subRetryBaseDelayMs(), subRetryMaxDelayMs());
         Instant nextExecuteTime = Instant.now().plusMillis(delay);
         // 条件更新：子任务可能已被并发路径（重复投递）写成 SUCCESS/FAILED，
         // 整文档 save 会把它复活成 RETRYING 并触发重复采集。
-        if (!subTaskDao.markRetryingIfNotTerminal(subTask.getId(), nextRetry, errorMessage, nextExecuteTime)) {
-            log.info("子任务已是终态，放弃重投: subTaskId={} retry={}/{}",
+        if (!subTaskDao.markRetryingIfNotTerminal(subTask.getId(), nextRetry, errorMessage,
+                nextExecuteTime, leaseToken, leaseOwner)) {
+            log.info("子任务已是终态或租约不匹配，放弃重投: subTaskId={} retry={}/{}",
                     subTask.getId(), nextRetry, subTask.getMaxRetry());
             return;
         }
@@ -553,13 +614,25 @@ public class TaskManagementService implements TaskResultListener {
      *         false = 已是终态（重复投递跳过）
      */
     private boolean markSubTaskFailed(SubTask subTask, String errorMessage) {
-        return subTaskDao.markTerminalIfFirst(subTask.getId(), ST_FAILED, null, null, errorMessage);
+        return markSubTaskFailed(subTask, errorMessage, null, null);
+    }
+
+    private boolean markSubTaskFailed(SubTask subTask, String errorMessage,
+                                      Long leaseToken, String leaseOwner) {
+        return subTaskDao.markTerminalIfFirst(subTask.getId(), ST_FAILED, null, null, errorMessage,
+                leaseToken, leaseOwner);
     }
 
     /**
      * 原子累加主任务计数；若已全部终态则条件迁移到 COMPLETED/FAILED，并在迁移成功时触发回调。
      */
     private void recordOutcomeAndFinish(String masterTaskId, boolean success) {
+        recordOutcomeAndFinish(masterTaskId, success, null);
+    }
+
+    private void recordOutcomeAndFinish(String masterTaskId, boolean success, String userId) {
+        // 子任务进入终态：归还 1 个用户在途名额
+        userInflightQuotaService.release(resolveUserId(userId, masterTaskId), 1);
         masterTaskDao.recordSubTaskOutcome(masterTaskId, success).ifPresent(master -> {
             if (master.getSuccessLinks() + master.getFailedLinks() >= master.getTotalLinks()) {
                 masterTaskDao.transitionToTerminalIfFirst(master.getId(),
@@ -588,7 +661,7 @@ public class TaskManagementService implements TaskResultListener {
     /**
      * 解析任务参数为供应商 {@code extra}。
      *
-     * <p>{@code requestParams} 是 JSON 字符串（如 {@code {"cookie":"...","sort":"hot","page":1}}），
+     * <p>{@code requestParams} 是 JSON 字符串（如 {@code {"cookie":"...","sort":"0","page":1}}），
      * 值统一转成字符串后交给供应商。
      */
     private Map<String, String> parseExtra(String requestParams) {
@@ -617,6 +690,21 @@ public class TaskManagementService implements TaskResultListener {
         return configService.loadUserTierConfig(tierCode)
                 .map(UserTierConfig::getPriority)
                 .orElse(999);
+    }
+
+    /** 对每条链接做短链展开；空列表安全。 */
+    private static List<String> expandLinks(List<String> links) {
+        if (links == null || links.isEmpty()) {
+            return List.of();
+        }
+        List<String> expanded = new ArrayList<>(links.size());
+        for (String link : links) {
+            if (link == null) {
+                continue;
+            }
+            expanded.add(ShortLinkExpander.expand(link));
+        }
+        return expanded;
     }
 
     /**

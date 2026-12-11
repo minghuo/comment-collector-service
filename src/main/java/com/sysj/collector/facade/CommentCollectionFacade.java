@@ -38,6 +38,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
@@ -71,6 +72,20 @@ public class CommentCollectionFacade {
     /** 高优先级层级判定阈值（有效优先级小于该值进 HIGH 流）。 */
     @Value("${collector.task.fair-quota-high-priority-bound:500}")
     private int highPriorityBoundDefault;
+
+    /**
+     * 单次 doCollect（含候选切换）墙钟上限（毫秒）；&lt;=0 表示不额外限制。
+     * 超时后停止尝试下一候选，返回已收集的失败原因。
+     */
+    @Value("${collector.pipeline.collect-deadline-ms:180000}")
+    private long collectDeadlineMsDefault;
+
+    /**
+     * 单子任务跨候选累计供应商调用次数上限（含各候选内 RetryStage 的每一次 next.get）。
+     * &lt;=0 表示不额外限制（仍受单候选 RetryStage 预算约束）。
+     */
+    @Value("${collector.pipeline.max-provider-attempts-per-subtask:6}")
+    private int maxProviderAttemptsDefault;
 
     private final ProviderConfigService configService;
     private final DynamicProviderRouter router;
@@ -351,19 +366,44 @@ public class CommentCollectionFacade {
             // 5. 遍历候选供应商并执行，失败时自动切换
             //    限流、熔断闸门、Bulkhead、重试、单次调用限时、结果上报全部在调用管线内完成（§9.2），
             //    门面只负责"选谁 + 失败后换谁 + 落库"。
+            //    跨候选共享真实触达计数 + 整次墙钟 deadline，由管线在每次 attempt 前扣减（RV-003）。
             Set<String> excludedKeys = new HashSet<>();
             Map<String, String> providerErrors = new LinkedHashMap<>();
+            long deadlineAt = collectDeadlineMs() <= 0
+                    ? Long.MAX_VALUE
+                    : System.currentTimeMillis() + collectDeadlineMs();
+            int maxAttempts = maxProviderAttempts();
+            AtomicInteger attemptsUsed = new AtomicInteger();
             for (ProviderConfig providerConfig : candidates) {
                 String key = providerConfig.getProviderKey();
                 if (excludedKeys.contains(key)) continue;
 
+                if (System.currentTimeMillis() >= deadlineAt) {
+                    providerErrors.put("_deadline", "整次采集墙钟预算耗尽");
+                    break;
+                }
+
+                // 切换前重验熔断：OPEN 直接跳过，避免打到 CircuitBreakerStage 才失败（SUP-003）
+                var circuit = router.circuitStateOf(platform, feature, key);
+                if (circuit == com.sysj.collector.core.circuit.CircuitState.OPEN) {
+                    providerErrors.put(key, "熔断中(OPEN)，跳过");
+                    excludedKeys.add(key);
+                    continue;
+                }
+
+                if (maxAttempts > 0 && attemptsUsed.get() >= maxAttempts) {
+                    providerErrors.put("_budget", "跨候选供应商调用次数耗尽（已用 "
+                            + attemptsUsed.get() + "/" + maxAttempts + "）");
+                    break;
+                }
+
                 CommentCollectResult result = executeProviderWithSwitch(
-                        request, providerConfig, excludedKeys, providerErrors);
+                        request, providerConfig, excludedKeys, providerErrors,
+                        attemptsUsed, maxAttempts, deadlineAt);
 
                 if (result != null && result.isSuccess()) {
                     return result;
                 }
-
                 excludedKeys.add(key);
             }
 
@@ -387,7 +427,10 @@ public class CommentCollectionFacade {
             CommentCollectRequest request,
             ProviderConfig providerConfig,
             Set<String> excludedKeys,
-            Map<String, String> providerErrors) {
+            Map<String, String> providerErrors,
+            AtomicInteger attemptsUsed,
+            int maxAttempts,
+            long deadlineAtMs) {
 
         String key = providerConfig.getProviderKey();
         CommentProvider provider;
@@ -401,7 +444,8 @@ public class CommentCollectionFacade {
         }
 
         try {
-            CommonEntity<Comment> result = pipeline.invoke(request, providerConfig, provider);
+            CommonEntity<Comment> result = pipeline.invoke(
+                    request, providerConfig, provider, attemptsUsed, maxAttempts, deadlineAtMs);
             return toResult(request, key, result);
 
         } catch (Exception e) {
@@ -415,6 +459,16 @@ public class CommentCollectionFacade {
             // 返回 null 触发外层循环切换到下一个供应商
             return null;
         }
+    }
+
+    private long collectDeadlineMs() {
+        return systemConfigService.getLong("collector.pipeline.collect-deadline-ms", collectDeadlineMsDefault);
+    }
+
+    /** @return &lt;=0 表示不限制（传给管线时保持 &lt;=0） */
+    private int maxProviderAttempts() {
+        return systemConfigService.getInt(
+                "collector.pipeline.max-provider-attempts-per-subtask", maxProviderAttemptsDefault);
     }
 
     /**
@@ -441,7 +495,13 @@ public class CommentCollectionFacade {
         }
 
         try {
-            CommonEntity<Comment> result = pipeline.invoke(request, providerConfig, provider);
+            // 点名路径同样受整次 deadline / 总尝试上限约束（RV-003）
+            long deadlineAt = collectDeadlineMs() <= 0
+                    ? Long.MAX_VALUE
+                    : System.currentTimeMillis() + collectDeadlineMs();
+            CommonEntity<Comment> result = pipeline.invoke(
+                    request, providerConfig, provider,
+                    new AtomicInteger(), maxProviderAttempts(), deadlineAt);
             return toResult(request, key, result);
         } catch (ProviderInvocationException e) {
             throw e;   // → 503 PROVIDER_UNAVAILABLE

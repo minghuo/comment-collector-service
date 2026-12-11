@@ -41,9 +41,9 @@ import java.util.concurrent.atomic.AtomicLong;
  * 消费者线程，不能让某个供应商的配置把线程长期钉死在等待上（这正是 Bulkhead 要防的事）。
  * 信号量是公平模式，因此等待者是 FIFO，不会出现先到的被后到的反复插队饿死。
  *
- * <p><b>信号量按配置重建</b>：{@code max_concurrency} 在 DB 里是可改的，重建时会放弃旧信号量上
- * 仍在途的许可。因此修改配置的那一瞬间并发上限可能短暂超限一次 —— 这是可接受的，
- * 换来的是"不用重启服务即可调整并发上限"。
+ * <p><b>信号量热缩放</b>：{@code max_concurrency} 在 DB 里可改；变更时在同一信号量上增减许可，
+ * 不丢弃旧 Holder，避免过渡期旧+新双倍额度。降低上限时只收回空闲许可，在途调用不受强制打断。
+ * <b>作用域为 per-instance</b>：集群总并发随实例数线性放大。
  *
  * <h3>2026-10-11 修订：开关与排队上限支持热覆盖</h3>
  * 三个参数此前是纯 {@code @Value}（改配置必须重启），与其它组件（熔断、限速、回调）
@@ -130,7 +130,7 @@ public class BulkheadStage implements ProviderInvocationStage {
         if (!acquire(holder, waitMs)) {
             rejected.incrementAndGet();
             throw new BulkheadFullException(ctx.providerKey(), holder.inUse.get(),
-                    holder.maxConcurrency, waitMs);
+                    holder.maxConcurrency.get(), waitMs);
         }
         holder.inUse.incrementAndGet();
         try {
@@ -185,39 +185,66 @@ public class BulkheadStage implements ProviderInvocationStage {
     }
 
     /**
-     * 取该供应商的信号量；配置值变化时按新上限重建。
+     * 取该供应商的信号量；配置值变化时在<strong>同一 Holder</strong>上缩放许可，
+     * 避免旧/新信号量并存导致过渡期超额（SUP-004）。
      *
-     * <p>为什么要加锁：{@code ConcurrentHashMap} 本身线程安全，但"判断 + 替换"不是原子的，
+     * <p>为什么要加锁：{@code ConcurrentHashMap} 本身线程安全，但"判断 + 创建/缩放"不是原子的，
      * 并发首次调用可能各建一个信号量，导致上限被放大一倍。
+     *
+     * <p><b>作用域</b>：本信号量为 <b>per-instance（JVM 本地）</b>；集群总并发 ≈
+     * {@code max_concurrency × 实例数}。
      */
     private Holder holderFor(String supplierKey, int maxConcurrency) {
         Holder existing = holders.get(supplierKey);
-        if (existing != null && existing.maxConcurrency == maxConcurrency) {
+        if (existing != null && existing.maxConcurrency.get() == maxConcurrency) {
             return existing;
         }
         synchronized (holderLock) {
             Holder current = holders.get(supplierKey);
-            if (current != null && current.maxConcurrency == maxConcurrency) {
+            if (current == null) {
+                Holder created = new Holder(maxConcurrency);
+                holders.put(supplierKey, created);
+                log.info("Bulkhead 额度初始化: key={} maxConcurrency={} (per-instance)",
+                        supplierKey, maxConcurrency);
+                return created;
+            }
+            int old = current.maxConcurrency.get();
+            if (old == maxConcurrency) {
                 return current;
             }
-            Holder created = new Holder(maxConcurrency);
-            holders.put(supplierKey, created);
-            log.info("Bulkhead 额度{}: key={} maxConcurrency={}{}",
-                    current == null ? "初始化" : "重建", supplierKey, maxConcurrency,
-                    current == null ? "" : "（原 " + current.maxConcurrency + "）");
-            return created;
+            current.resize(maxConcurrency);
+            log.info("Bulkhead 额度缩放: key={} {} → {} (per-instance；在途调用保留旧许可，降低时不强制打断)",
+                    supplierKey, old, maxConcurrency);
+            return current;
         }
     }
 
-    /** 单个供应商的额度。 */
+    /** 单个供应商的额度（可热缩放许可，不替换信号量实例）。 */
     private static final class Holder {
         private final Semaphore semaphore;
-        private final int maxConcurrency;
+        private final AtomicInteger maxConcurrency;
         private final AtomicInteger inUse = new AtomicInteger();
 
         private Holder(int maxConcurrency) {
-            this.maxConcurrency = maxConcurrency;
+            this.maxConcurrency = new AtomicInteger(maxConcurrency);
             this.semaphore = new Semaphore(maxConcurrency, true);
+        }
+
+        /**
+         * 调整许可上限：升高时 release 差额；降低时 drain 多余 available（不打断在途）。
+         * 过渡期实际并发 ≤ max(旧在途, 新上限) + 短暂竞态，不会出现旧+新双倍放发。
+         */
+        private void resize(int newMax) {
+            int old = maxConcurrency.getAndSet(newMax);
+            if (newMax > old) {
+                semaphore.release(newMax - old);
+                return;
+            }
+            if (newMax < old) {
+                int toDrain = old - newMax;
+                // 尽量收回空闲许可；在途占用的许可在 release 时自然回到新上限语义
+                semaphore.tryAcquire(toDrain);
+            }
         }
     }
 
@@ -246,7 +273,8 @@ public class BulkheadStage implements ProviderInvocationStage {
         Map<String, String> out = new LinkedHashMap<>();
         holders.entrySet().stream()
                 .sorted(Map.Entry.comparingByKey())
-                .forEach(e -> out.put(e.getKey(), e.getValue().inUse.get() + "/" + e.getValue().maxConcurrency));
+                .forEach(e -> out.put(e.getKey(),
+                        e.getValue().inUse.get() + "/" + e.getValue().maxConcurrency.get()));
         return out;
     }
 }
