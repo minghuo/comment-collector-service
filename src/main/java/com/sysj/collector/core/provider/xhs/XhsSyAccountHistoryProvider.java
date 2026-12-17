@@ -46,14 +46,9 @@ public class XhsSyAccountHistoryProvider implements AccountHistoryProvider {
     @Override
     public CommonEntity<AccountHistoryItem> fetchHistory(AccountHistoryCollectRequest request) {
         Map<String, String> extra = request.getExtra() == null ? Map.of() : request.getExtra();
-        String userId = StringUtils.firstNonBlank(
-                extra.get(AccountHistoryKeys.ACCOUNT_ID),
-                request.resolveAccountId(),
-                extractUserId(request.getFromUrl()));
-        String shareText = StringUtils.firstNonBlank(extra.get("shareText"), request.getFromUrl());
-        if (StringUtils.isNotBlank(userId) && (userId.contains("/") || userId.contains("?"))) {
-            userId = extractUserId(userId);
-        }
+        String userId = resolveUserId(request, extra);
+        String shareText = StringUtils.firstNonBlank(extra.get("shareText"),
+                request == null ? null : request.getFromUrl());
         if (StringUtils.isBlank(userId) && StringUtils.isBlank(shareText)) {
             return SyTikHubResponses.fail(CommonStatusEnum.STATUS_PARAM, "缺少小红书 user_id / share_text");
         }
@@ -71,20 +66,48 @@ public class XhsSyAccountHistoryProvider implements AccountHistoryProvider {
             if (entity.getStatus() != CommonStatusEnum.STATUS_SUCCESS) {
                 return entity;
             }
-            String next = lastNoteCursor(body);
-            boolean more = SyTikHubResponses.hasMore(body)
-                    || (StringUtils.isNotBlank(next) && !StringUtils.equals(next, cursor)
-                    && entity.getDataList() != null && !entity.getDataList().isEmpty());
-            entity.setHaseMore(more && StringUtils.isNotBlank(next));
-            entity.setNextUrl(entity.getHaseMore() ? next : null);
-            return entity;
+            return applyPaging(entity, body, cursor);
         } catch (Exception e) {
             log.warn("[xhs-sy-history] failed: {}", e.getMessage());
             return SyTikHubResponses.fail(CommonStatusEnum.STATUS_ERROR, e.getMessage());
         }
     }
 
-    private static String lastNoteCursor(String body) {
+    /**
+     * userId：extra.accountId → request.accountId → fromUrl {@code /user/profile/{24hex}}。
+     * 若值含路径/query，再尝试正则提取。
+     */
+    static String resolveUserId(AccountHistoryCollectRequest request, Map<String, String> extra) {
+        Map<String, String> safeExtra = extra == null ? Map.of() : extra;
+        String userId = StringUtils.firstNonBlank(
+                safeExtra.get(AccountHistoryKeys.ACCOUNT_ID),
+                request == null ? null : request.resolveAccountId(),
+                extractUserId(request == null ? null : request.getFromUrl()));
+        if (StringUtils.isNotBlank(userId) && (userId.contains("/") || userId.contains("?"))) {
+            userId = extractUserId(userId);
+        }
+        return StringUtils.trimToNull(userId);
+    }
+
+    /**
+     * 下一页游标取自列表末条 {@code cursor}/{@code id}（常为 note_id），
+     * 而非顶层 {@code cursor}；与当前 cursor 相同或无列表则视为没有更多。
+     */
+    static CommonEntity<AccountHistoryItem> applyPaging(CommonEntity<AccountHistoryItem> entity,
+                                                        String body, String currentCursor) {
+        if (entity == null) {
+            return null;
+        }
+        String next = lastNoteCursor(body);
+        boolean more = SyTikHubResponses.hasMore(body)
+                || (StringUtils.isNotBlank(next) && !StringUtils.equals(next, currentCursor)
+                && entity.getDataList() != null && !entity.getDataList().isEmpty());
+        entity.setHaseMore(more && StringUtils.isNotBlank(next));
+        entity.setNextUrl(Boolean.TRUE.equals(entity.getHaseMore()) ? next : null);
+        return entity;
+    }
+
+    static String lastNoteCursor(String body) {
         List<String> notes = SyTikHubResponses.firstList(body,
                 "$.data.data.notes", "$.data.notes", "$.notes");
         if (notes.isEmpty()) {
@@ -94,7 +117,7 @@ public class XhsSyAccountHistoryProvider implements AccountHistoryProvider {
         return SyTikHubResponses.firstText(last, "$.cursor", "$.id", "$.note_id", "$.noteId");
     }
 
-    private static String extractUserId(String url) {
+    static String extractUserId(String url) {
         if (StringUtils.isBlank(url)) {
             return null;
         }
