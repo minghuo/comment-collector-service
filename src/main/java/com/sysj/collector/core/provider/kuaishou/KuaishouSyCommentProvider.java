@@ -68,13 +68,15 @@ public class KuaishouSyCommentProvider implements CommentProvider {
             }
             String pcursor = SyTikHubResponses.firstText(body,
                     "$.data.pcursor", "$.pcursor", "$.data.data.pcursor");
-            boolean more = SyTikHubResponses.pcursorHasMore(pcursor);
+            boolean pageHadItems = entity.getDataList() != null && !entity.getDataList().isEmpty();
+            boolean more = pageHadItems && SyTikHubResponses.pcursorHasMore(pcursor)
+                    && !StringUtils.equals(pcursor, cursor);
             entity.setHaseMore(more);
             entity.setNextUrl(more ? pcursor : null);
             return entity;
         } catch (Exception e) {
             log.warn("[ks-sy] failed: {}", e.getMessage());
-            return SyTikHubResponses.fail(CommonStatusEnum.STATUS_ERROR, e.getMessage());
+            return SyTikHubResponses.transientFail(e.getMessage());
         }
     }
 }

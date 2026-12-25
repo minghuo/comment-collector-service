@@ -76,6 +76,14 @@ public class SubTask {
      */
     private String pageCursor;
 
+    /**
+     * Golaxy 瞬时失败同游标软续采累计次数。
+     *
+     * <p>正常前进续采时重置为 0；软续采子任务 = 父任务值 + 1。
+     * 达到 {@code collector.task.auto-paging.sticky-max-retries} 后不再软续采，落 FAILED。
+     */
+    private int stickyRetryCount;
+
     /** 执行结果（JSON字符串） */
     private String result;
 

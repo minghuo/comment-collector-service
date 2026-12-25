@@ -1,27 +1,24 @@
 package com.sysj.collector.core.provider.douyin;
 
-import cn.hutool.core.collection.CollUtil;
-import com.bewilder.parser.CommonParser;
 import com.bewilder.tools.CommonTools;
 import com.sysj.collector.constants.GolaxyConstants;
-import com.sysj.collector.core.provider.support.PlatformUrlIds;
-import com.sysj.collector.core.provider.support.ProviderUrls;
-import com.sysj.collector.core.provider.CommentProvider;
 import com.sysj.collector.core.provider.Capability;
+import com.sysj.collector.core.provider.CommentProvider;
 import com.sysj.collector.core.provider.ProviderCapability;
 import com.sysj.collector.core.provider.ProviderMeta;
+import com.sysj.collector.core.provider.support.GolaxyCommentResponses;
+import com.sysj.collector.core.provider.support.HttpUtilProvider;
+import com.sysj.collector.core.provider.support.PlatformUrlIds;
+import com.sysj.collector.core.provider.support.ProviderUrls;
 import com.sysj.collector.model.Comment;
 import com.sysj.collector.model.CommentCollectRequest;
 import com.sysj.collector.model.CommonEntity;
 import com.sysj.collector.model.CommonStatusEnum;
-import com.sysj.collector.core.provider.support.HttpUtilProvider;
 import com.sysj.http.HttpUtil;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.lang3.StringUtils;
 import org.springframework.stereotype.Component;
 
-import java.util.ArrayList;
-import java.util.List;
 import java.util.Map;
 
 /**
@@ -30,7 +27,8 @@ import java.util.Map;
  * <p>Bean 名称 = {@code douyin_golaxy}。
  *
  * <p>实现对照 {@code auto-task-web} 的 {@code DyCrawler}：
- * 内部失败重试 3 次（每次间隔 1s），页码型翻页，字段解析走 {@link Comment#buildFromGolaxy(String)}。
+ * 页码型翻页，字段解析走 {@link Comment#buildFromGolaxy(String)}；
+ * 上游瞬时失败语义见 {@link GolaxyCommentResponses}。
  *
  * <h3>入参（{@code request.extra}）</h3>
  * <ul>
@@ -64,7 +62,6 @@ public class DouyinGolaxyCrawlerProvider implements CommentProvider {
             return CommonEntity.<Comment>builder().haseMore(false)
                     .status(CommonStatusEnum.STATUS_PARAM).build();
         }
-        // 修 R8：mid/commentId 来自调用方 extra，必须 URL 编码后再拼 query（page 是 int，无需编码）
         String apiUrl;
         if (StringUtils.isNotBlank(commentId)) {
             apiUrl = String.format("%s/reply/douyin?apiKey=%s&video_id=%s&comment_id=%s&page=%s",
@@ -81,57 +78,21 @@ public class DouyinGolaxyCrawlerProvider implements CommentProvider {
     /**
      * 统一的取数 + 解析逻辑（主评论与子评论共用，仅 URL 不同）。
      *
-     * <p><b>只发一次请求</b>：重试归管线 {@code RetryStage}，次数取任务所用平台功能配置的
-     * {@code providers[].max_retry}，且每次重试都会重新过 {@code RateLimitStage} 领取令牌 ——
-     * 既尊重上游 DPS，也不会让一次 fetch 内的私有重试绕开令牌桶（原 {@code RETRY = 3} 已删除）。
+     * <p><b>只发一次请求</b>：重试归管线 {@code RetryStage}。
      */
     private CommonEntity<Comment> fetch(String apiUrl, int page) {
         try {
             String body = httpUtil.getString(apiUrl, false);
-            if (StringUtils.isNotBlank(body) && body.contains("comments")) {
-                // 上游用 code != 200 表达失败（如 {"code":500,"message":"获取评论信息失败, 请重试"}），
-                // 此时不能当成"成功但无数据"，否则会被误判为 SUCCESS，既不重试也不切换供应商。
-                String upstreamCodeStr = CommonParser.getJsonPathOne(body, "$.code");
-                if (StringUtils.isNotBlank(upstreamCodeStr)) {
-                    Integer upstreamCode = CommonTools.stringToInteger(upstreamCodeStr);
-                    if (upstreamCode != null && upstreamCode != 200) {
-                        String message = CommonParser.getJsonPathOne(body, "$.message");
-                        log.warn("{} 上游返回失败: code={} message={}", providerKey(), upstreamCode, message);
-                        return failed("上游失败 code=" + upstreamCode);
-                    }
-                }
-                boolean hasMore = "1".equals(CommonParser.getJsonPathOne(body, "$.has_more"));
-                Integer totalPage = CommonTools.totalPage(
-                        CommonTools.stringToInteger(CommonParser.getJsonPathOne(body, "$.total")), 20);
-                List<String> commentStrList = CommonParser.getJsonPathMany(body, "$.comments");
-                List<Comment> comments = new ArrayList<>();
-                if (CollUtil.isNotEmpty(commentStrList)) {
-                    for (String commentStr : commentStrList) {
-                        comments.add(Comment.buildFromGolaxy(commentStr));
-                    }
-                }
-                return CommonEntity.<Comment>builder()
-                        .haseMore(hasMore)
-                        .nextUrl(hasMore ? String.valueOf(page + 1) : null)
-                        .totalPage(totalPage)
-                        .status(CommonStatusEnum.STATUS_SUCCESS)
-                        .dataList(comments)
-                        .build();
+            CommonEntity<Comment> entity = GolaxyCommentResponses.parse(
+                    body, Comment::buildFromGolaxy, GolaxyCommentResponses.NextMode.PAGE, page);
+            if (entity.getStatus() != CommonStatusEnum.STATUS_SUCCESS) {
+                log.warn("{} {}", providerKey(), entity.getMsg());
             }
-            return failed("响应不含 comments 字段");
+            return entity;
         } catch (Exception e) {
             log.warn("[dy-golaxy] 请求失败: {}", e.getMessage());
-            return failed(e.getMessage());
+            return GolaxyCommentResponses.transientFail("请求异常: " + e.getMessage());
         }
-    }
-
-    /** 失败结果：由管线 {@code validate} 统一判定失败，再交给重试/候选切换。 */
-    private static CommonEntity<Comment> failed(String message) {
-        return CommonEntity.<Comment>builder()
-                .haseMore(false)
-                .status(CommonStatusEnum.STATUS_ERROR)
-                .msg(message)
-                .build();
     }
 
     private static String resolveDyMid(String explicitMid, String fromUrl, String targetId) {

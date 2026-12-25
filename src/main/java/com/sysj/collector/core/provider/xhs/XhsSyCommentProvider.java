@@ -5,6 +5,7 @@ import com.sysj.collector.core.provider.Capability;
 import com.sysj.collector.core.provider.CommentProvider;
 import com.sysj.collector.core.provider.ProviderCapability;
 import com.sysj.collector.core.provider.ProviderMeta;
+import com.sysj.collector.core.provider.support.PagingAdvanceGuard;
 import com.sysj.collector.core.provider.support.PlatformUrlIds;
 import com.sysj.collector.core.provider.support.SyCommonClient;
 import com.sysj.collector.core.provider.support.SyTikHubResponses;
@@ -23,6 +24,9 @@ import java.util.Map;
  *
  * <p>翻页需同时回传 {@code cursor}+{@code index}+{@code pageArea}。自动翻页只有一个
  * {@code extra.cursor} 槽位，因此把三者编码为 {@code cursor||index||pageArea}。
+ *
+ * <p>假 hasMore 收敛：即使上游 {@code has_more=true}，也要求 <b>cursor 相对请求有前进</b>，
+ * 且本页有数据；仅 index 变化不算前进（避免空转至 max-pages）。
  */
 @ProviderCapability({Capability.COMMENT, Capability.SUB_COMMENT, Capability.CURSOR_PAGING, Capability.SYNC_SUPPORTED})
 @ProviderMeta(platform = "xhs", feature = "comment", name = "小红书-尚亿通用接口",
@@ -79,16 +83,14 @@ public class XhsSyCommentProvider implements CommentProvider {
                     "$.data.data.index", "$.data.index", "$.index");
             String nextArea = SyTikHubResponses.firstText(body,
                     "$.data.data.pageArea", "$.data.pageArea", "$.pageArea");
-            // 以 has_more 为主；显式 false 强制结束；仅字段缺失时用 cursor 变化兜底
             Boolean flag = SyTikHubResponses.hasMoreFlag(body);
-            boolean more;
-            if (flag != null) {
-                more = flag;
-            } else {
-                more = StringUtils.isNotBlank(nextCursor)
-                        && !StringUtils.equals(nextCursor, paging[0]);
-            }
-            if (more && StringUtils.isNotBlank(nextCursor)) {
+            boolean upstreamMore = flag != null ? flag
+                    : (StringUtils.isNotBlank(nextCursor) && !StringUtils.equals(nextCursor, paging[0]));
+            boolean pageHadItems = entity.getDataList() != null && !entity.getDataList().isEmpty();
+            // 必须以 cursor 前进为准，不认单独的 index 变化
+            boolean more = PagingAdvanceGuard.allowContinue(
+                    upstreamMore, nextCursor, paging[0], pageHadItems);
+            if (more) {
                 entity.setHaseMore(true);
                 entity.setNextUrl(encodePaging(
                         nextCursor,
@@ -101,7 +103,7 @@ public class XhsSyCommentProvider implements CommentProvider {
             return entity;
         } catch (Exception e) {
             log.warn("[xhs-sy] failed: {}", e.getMessage());
-            return SyTikHubResponses.fail(CommonStatusEnum.STATUS_ERROR, e.getMessage());
+            return SyTikHubResponses.transientFail(e.getMessage());
         }
     }
 

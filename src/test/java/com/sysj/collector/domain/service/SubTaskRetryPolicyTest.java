@@ -15,6 +15,10 @@ class SubTaskRetryPolicyTest {
     void transientFailuresAreRetryable() {
         assertTrue(SubTaskRetryPolicy.isRetryable("执行异常: Read timeout"));
         assertTrue(SubTaskRetryPolicy.isRetryable("供应商 [weibo_official] 返回失败状态: STATUS_ERROR"));
+        assertTrue(SubTaskRetryPolicy.isRetryable(
+                "供应商 [douyin_golaxy] 返回失败状态: STATUS_ERROR / GOLAXY_TRANSIENT:上游失败 code=500"));
+        assertTrue(SubTaskRetryPolicy.isRetryable(
+                "供应商 [xhs_sy] 返回失败状态: STATUS_ERROR / SY_TRANSIENT:上游失败: 请重试"));
         assertTrue(SubTaskRetryPolicy.isRetryable("限流未获取到令牌"));
         assertTrue(SubTaskRetryPolicy.isRetryable(null));
         assertTrue(SubTaskRetryPolicy.isRetryable(" "));

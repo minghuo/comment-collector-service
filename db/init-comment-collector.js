@@ -628,6 +628,7 @@ await db.sub_task.createIndex({ status: 1, create_time: 1 }, { name: 'idx_status
 // 修 R4：键里必须带上翻页深度 page_count。同一主任务下"同一链接"会**合法地**存在多条子任务 ——
 // 自动翻页续采子任务刻意复用父链接（TaskManagementService.createContinuationIfNeeded 里的
 // continuation.setLink(parent.getLink())），只有 page_count 递增（1 = 首次提交，2+ = 续采第 N-1 轮）。
+// sticky_retry_count：Golaxy 瞬时 500/空包同游标软续采累计次数（schema-less，达 sticky-max-retries 后落 FAILED）。
 // 旧索引只到 (master_task_id, link)，于是**第一条续采子任务必然撞唯一键**：
 // DuplicateKeyException 落在 markTerminalIfFirst 与 recordOutcomeAndFinish 之间，
 // 把主任务的收敛计数永久吃掉（成功+失败 永远小于 total_links ⇒ 主任务不收敛、回调不触发）。

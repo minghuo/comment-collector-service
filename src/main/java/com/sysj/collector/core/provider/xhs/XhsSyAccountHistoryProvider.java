@@ -6,6 +6,7 @@ import com.sysj.collector.core.provider.Capability;
 import com.sysj.collector.core.provider.ProviderCapability;
 import com.sysj.collector.core.provider.ProviderMeta;
 import com.sysj.collector.core.provider.support.AccountHistoryKeys;
+import com.sysj.collector.core.provider.support.PagingAdvanceGuard;
 import com.sysj.collector.core.provider.support.SyCommonClient;
 import com.sysj.collector.core.provider.support.SyTikHubResponses;
 import com.sysj.collector.model.AccountHistoryCollectRequest;
@@ -99,11 +100,13 @@ public class XhsSyAccountHistoryProvider implements AccountHistoryProvider {
             return null;
         }
         String next = lastNoteCursor(body);
-        boolean more = SyTikHubResponses.hasMore(body)
-                || (StringUtils.isNotBlank(next) && !StringUtils.equals(next, currentCursor)
-                && entity.getDataList() != null && !entity.getDataList().isEmpty());
-        entity.setHaseMore(more && StringUtils.isNotBlank(next));
-        entity.setNextUrl(Boolean.TRUE.equals(entity.getHaseMore()) ? next : null);
+        boolean pageHadItems = entity.getDataList() != null && !entity.getDataList().isEmpty();
+        // 假 hasMore：必须 cursor 前进且本页有数据；不再单独信任上游 has_more
+        boolean more = PagingAdvanceGuard.allowContinue(
+                SyTikHubResponses.hasMore(body) || StringUtils.isNotBlank(next),
+                next, currentCursor, pageHadItems);
+        entity.setHaseMore(more);
+        entity.setNextUrl(more ? next : null);
         return entity;
     }
 

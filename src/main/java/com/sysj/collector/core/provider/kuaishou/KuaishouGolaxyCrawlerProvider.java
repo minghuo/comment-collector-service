@@ -1,13 +1,11 @@
 package com.sysj.collector.core.provider.kuaishou;
 
-import cn.hutool.core.collection.CollUtil;
-import com.bewilder.parser.CommonParser;
-import com.bewilder.tools.CommonTools;
 import com.sysj.collector.constants.GolaxyConstants;
 import com.sysj.collector.core.provider.Capability;
 import com.sysj.collector.core.provider.CommentProvider;
 import com.sysj.collector.core.provider.ProviderCapability;
 import com.sysj.collector.core.provider.ProviderMeta;
+import com.sysj.collector.core.provider.support.GolaxyCommentResponses;
 import com.sysj.collector.core.provider.support.HttpUtilProvider;
 import com.sysj.collector.core.provider.support.PlatformUrlIds;
 import com.sysj.collector.core.provider.support.ProviderUrls;
@@ -20,18 +18,12 @@ import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.lang3.StringUtils;
 import org.springframework.stereotype.Component;
 
-import java.util.ArrayList;
-import java.util.List;
 import java.util.Map;
 
 /**
  * 快手 - 中科天玑供应商。
  *
- * <p>Bean 名称 = {@code kuaishou_golaxy}。
- *
- * <p>实现对照 {@code auto-task-web} 的 {@code KsCrawler}：
- * 主评论 {@code /kuaishou}、子评论 {@code /reply/kuaishou}，游标型翻页；
- * 字段解析走 {@link Comment#buildFromGolaxy(String)}。
+ * <p>Bean 名称 = {@code kuaishou_golaxy}。游标型翻页；上游瞬时失败语义见 {@link GolaxyCommentResponses}。
  *
  * <h3>入参（{@code request.extra}）</h3>
  * <ul>
@@ -67,7 +59,6 @@ public class KuaishouGolaxyCrawlerProvider implements CommentProvider {
             return CommonEntity.<Comment>builder().haseMore(false)
                     .status(CommonStatusEnum.STATUS_PARAM).msg("无法解析快手 video_id").build();
         }
-        // 修 R8：mid/commentId/cursor 必须 URL 编码后再拼 query
         String apiUrl;
         if (StringUtils.isNotBlank(commentId)) {
             apiUrl = String.format("%s/reply/kuaishou?apiKey=%s&video_id=%s&comment_id=%s&cursor=%s",
@@ -79,58 +70,27 @@ public class KuaishouGolaxyCrawlerProvider implements CommentProvider {
                     GolaxyConstants.COMMENT_BASE_URL, GolaxyConstants.COMMENT_API_KEY,
                     ProviderUrls.encodeParam(mid), ProviderUrls.encodeParam(cursor));
         }
-        return fetch(apiUrl);
+        return fetch(apiUrl, cursor);
     }
 
-    private CommonEntity<Comment> fetch(String apiUrl) {
+    private CommonEntity<Comment> fetch(String apiUrl, String requestCursor) {
         try {
             String body = httpUtil.getString(apiUrl, false);
-            if (StringUtils.isNotBlank(body) && body.contains("comments")) {
-                String upstreamCodeStr = CommonParser.getJsonPathOne(body, "$.code");
-                if (StringUtils.isNotBlank(upstreamCodeStr)) {
-                    Integer upstreamCode = CommonTools.stringToInteger(upstreamCodeStr);
-                    if (upstreamCode != null && upstreamCode != 200) {
-                        String message = CommonParser.getJsonPathOne(body, "$.message");
-                        log.warn("{} 上游返回失败: code={} message={}", providerKey(), upstreamCode, message);
-                        return failed("上游失败 code=" + upstreamCode);
-                    }
-                }
-                String nextCursor = CommonParser.getJsonPathOne(body, "$.cursor");
-                boolean hasMore = "1".equals(CommonParser.getJsonPathOne(body, "$.has_more"));
-                Integer totalPage = CommonTools.totalPage(
-                        CommonTools.stringToInteger(CommonParser.getJsonPathOne(body, "$.total")), 20);
-                List<String> commentStrList = CommonParser.getJsonPathMany(body, "$.comments");
-                List<Comment> comments = new ArrayList<>();
-                if (CollUtil.isNotEmpty(commentStrList)) {
-                    for (String commentStr : commentStrList) {
-                        comments.add(Comment.buildFromGolaxy(commentStr));
-                    }
-                }
-                return CommonEntity.<Comment>builder()
-                        .haseMore(hasMore)
-                        .nextUrl(nextCursor)
-                        .totalPage(totalPage)
-                        .status(CommonStatusEnum.STATUS_SUCCESS)
-                        .dataList(comments)
-                        .build();
+            CommonEntity<Comment> entity = GolaxyCommentResponses.parse(
+                    body, Comment::buildFromGolaxy, GolaxyCommentResponses.NextMode.CURSOR, 1,
+                    requestCursor);
+            if (entity.getStatus() != CommonStatusEnum.STATUS_SUCCESS) {
+                log.warn("{} {}", providerKey(), entity.getMsg());
             }
-            return failed("响应不含 comments 字段");
+            return entity;
         } catch (Exception e) {
             log.warn("[ks-golaxy] 请求失败: {}", e.getMessage());
-            return failed(e.getMessage());
+            return GolaxyCommentResponses.transientFail("请求异常: " + e.getMessage());
         }
     }
 
     private static String resolveKsMid(String explicitMid, String fromUrl, String targetId) {
         String id = PlatformUrlIds.kuaishou(explicitMid, fromUrl, targetId);
         return StringUtils.isNotBlank(id) ? id : ProviderUrls.resolveMid(null, fromUrl, targetId);
-    }
-
-    private static CommonEntity<Comment> failed(String message) {
-        return CommonEntity.<Comment>builder()
-                .haseMore(false)
-                .status(CommonStatusEnum.STATUS_ERROR)
-                .msg(message)
-                .build();
     }
 }

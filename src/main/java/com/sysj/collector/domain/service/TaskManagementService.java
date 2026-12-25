@@ -3,6 +3,9 @@ package com.sysj.collector.domain.service;
 
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.sysj.collector.core.provider.support.AccountHistoryKeys;
+import com.sysj.collector.core.provider.support.PlatformCursorKeys;
+import com.sysj.collector.core.provider.support.UserInfoKeys;
 import com.sysj.collector.core.router.ShortLinkExpander;
 import com.sysj.collector.domain.document.MasterTask;
 import com.sysj.collector.domain.document.SubTask;
@@ -91,6 +94,10 @@ public class TaskManagementService implements TaskResultListener {
     @Value("${collector.task.auto-paging.max-pages:10}")
     private int autoPagingMaxPagesDefault;
 
+    /** Golaxy 瞬时失败同游标软续采次数上限默认值。 */
+    @Value("${collector.task.auto-paging.sticky-max-retries:3}")
+    private int stickyMaxRetriesDefault;
+
     /**
      * "陈旧 RUNNING"判据默认值（毫秒）：启动恢复时，RUNNING 子任务的 update_time 早于
      * {@code now - 该值} 才视为上个实例留下的墓碑并可被接管（见 {@link SubTaskDao#markRunningIfStale}）。
@@ -121,6 +128,11 @@ public class TaskManagementService implements TaskResultListener {
 
     private int autoPagingMaxPages() {
         return (int) systemConfigService.getLong("collector.task.auto-paging.max-pages", autoPagingMaxPagesDefault);
+    }
+
+    private int stickyMaxRetries() {
+        return (int) systemConfigService.getLong(
+                "collector.task.auto-paging.sticky-max-retries", stickyMaxRetriesDefault);
     }
 
     /**
@@ -469,6 +481,14 @@ public class TaskManagementService implements TaskResultListener {
             return;
         }
 
+        // Golaxy/尚亿瞬时 500/空包：自动翻页下同游标软续采，避免整链掐断
+        Optional<MasterTask> masterOpt = masterTaskDao.findById(masterTaskId);
+        if (masterOpt.isPresent()
+                && tryStickyContinuation(masterOpt.get(), subTask, errorMessage, leaseToken, leaseOwner)) {
+            recordOutcomeAndFinish(masterTaskId, true, resolveUserId(userId, masterTaskId));
+            return;
+        }
+
         if (markSubTaskFailed(subTask, errorMessage, leaseToken, leaseOwner)) {
             recordOutcomeAndFinish(masterTaskId, false, resolveUserId(userId, masterTaskId));
         } else {
@@ -494,13 +514,17 @@ public class TaskManagementService implements TaskResultListener {
         if (result == null || !result.isHasMore()) {
             return;
         }
-        boolean autoPage = masterTask.getAutoPage() != null
-                ? masterTask.getAutoPage()
-                : systemConfigService.getBool("collector.task.auto-paging.enabled", autoPagingEnabledDefault);
-        if (!autoPage) {
+        if (!isAutoPageEnabled(masterTask)) {
             return;
         }
-        var mode = com.sysj.collector.core.provider.support.PlatformCursorKeys
+        // 评论本页 0 条仍宣称 hasMore：假信号，跳过续采（账号历史 toCommentCollectResult 故意 comments=[]，不能套用）
+        if (isCommentFeature(masterTask.getFeatureCode())
+                && (result.getComments() == null || result.getComments().isEmpty())) {
+            log.info("跳过续采：评论本页无数据但 hasMore=true masterTaskId={} subTaskId={}",
+                    masterTask.getId(), parent.getId());
+            return;
+        }
+        var mode = PlatformCursorKeys
                 .of(masterTask.getPlatformCode(), masterTask.getFeatureCode()).orElse(null);
         int parentDepth = Math.max(1, parent.getPageCount());
         int parentPage = resolveParentPage(masterTask, parent);
@@ -513,12 +537,90 @@ public class TaskManagementService implements TaskResultListener {
             return;
         }
 
+        enqueueContinuation(masterTask, parent, parentDepth + 1, next.get(), 0,
+                "自动翻页续采");
+    }
+
+    /**
+     * Golaxy 瞬时失败同游标软续采：当前页记 SUCCESS(0 条) + 同 cursor/page 再开一条子任务。
+     *
+     * @return true = 已接管（调用方勿再落 FAILED）；false = 不满足条件，走普通失败路径
+     */
+    private boolean tryStickyContinuation(MasterTask masterTask, SubTask parent, String errorMessage,
+                                          Long leaseToken, String leaseOwner) {
+        if (!isAutoPageEnabled(masterTask)) {
+            return false;
+        }
+        var mode = PlatformCursorKeys
+                .of(masterTask.getPlatformCode(), masterTask.getFeatureCode()).orElse(null);
+        if (mode == null) {
+            return false;
+        }
+        int parentDepth = Math.max(1, parent.getPageCount());
+        if (!GolaxyStickyPagingPolicy.shouldSticky(true, errorMessage,
+                parent.getStickyRetryCount(), stickyMaxRetries(),
+                parentDepth, autoPagingMaxPages())) {
+            return false;
+        }
+        int parentPage = resolveParentPage(masterTask, parent);
+        String stickyCursor = GolaxyStickyPagingPolicy.stickyCursor(
+                mode, parentPage, parentDepth > 1 ? parent.getPageCursor() : null);
+
+        String summary = "{\"count\":0,\"hasMore\":true,\"stickyTransient\":true,\"detail\":\""
+                + escapeJson(errorMessage) + "\"}";
+        boolean first = subTaskDao.markTerminalIfFirst(parent.getId(), ST_SUCCESS,
+                null, summary, errorMessage, leaseToken, leaseOwner);
+        if (!first) {
+            log.debug("软续采跳过：子任务已是终态或租约不匹配: subTaskId={}", parent.getId());
+            return true; // 已有并发路径处理，勿再 FAILED
+        }
+
+        int nextSticky = parent.getStickyRetryCount() + 1;
+        boolean enqueued = enqueueContinuation(masterTask, parent, parentDepth + 1, stickyCursor, nextSticky,
+                "上游瞬时软续采");
+        if (!enqueued) {
+            log.warn("上游瞬时软续采未入队（配额/深度/重复）: parent={} sticky={}/{} err={}",
+                    parent.getId(), nextSticky, stickyMaxRetries(), errorMessage);
+        } else {
+            log.info("上游瞬时软续采: parent={} pageCount={} cursor={} sticky={}/{}",
+                    parent.getId(), parentDepth + 1, stickyCursor, nextSticky, stickyMaxRetries());
+        }
+        return true;
+    }
+
+    private boolean isAutoPageEnabled(MasterTask masterTask) {
+        return masterTask.getAutoPage() != null
+                ? masterTask.getAutoPage()
+                : systemConfigService.getBool("collector.task.auto-paging.enabled", autoPagingEnabledDefault);
+    }
+
+    /** 评论功能（非账号历史 / 用户信息）：空页 hasMore 守卫仅对此生效。 */
+    private static boolean isCommentFeature(String featureCode) {
+        if (featureCode == null || featureCode.isBlank()) {
+            return true;
+        }
+        String f = featureCode.trim();
+        return !AccountHistoryKeys.FEATURE_CODE.equalsIgnoreCase(f)
+                && !UserInfoKeys.isUserInfo(f)
+                && !"repost".equalsIgnoreCase(f);
+    }
+
+    /**
+     * 落库并提交续采子任务。
+     *
+     * @param stickyRetryCount 正常前进传 0；同游标软续采传父值+1
+     * @return 是否成功入队（重复键 / 配额拒绝为 false）
+     */
+    private boolean enqueueContinuation(MasterTask masterTask, SubTask parent,
+                                        int pageCount, String pageCursor, int stickyRetryCount,
+                                        String logLabel) {
         try {
             userInflightQuotaService.reserve(masterTask.getUserId(), 1);
         } catch (QueueFullException qfe) {
-            log.warn("续采被用户在途配额拒绝: masterTaskId={} userId={} size={}/{}",
-                    masterTask.getId(), masterTask.getUserId(), qfe.getQueueSize(), qfe.getQueueCapacity());
-            return;
+            log.warn("{}被用户在途配额拒绝: masterTaskId={} userId={} size={}/{}",
+                    logLabel, masterTask.getId(), masterTask.getUserId(),
+                    qfe.getQueueSize(), qfe.getQueueCapacity());
+            return false;
         }
 
         SubTask continuation = new SubTask();
@@ -529,24 +631,23 @@ public class TaskManagementService implements TaskResultListener {
         continuation.setPriority(parent.getPriority());
         continuation.setRetryCount(0);
         continuation.setMaxRetry(parent.getMaxRetry());
-        continuation.setPageCount(parentDepth + 1);
-        continuation.setPageCursor(next.get());
+        continuation.setPageCount(pageCount);
+        continuation.setPageCursor(pageCursor);
+        continuation.setStickyRetryCount(stickyRetryCount);
         continuation.setCreateTime(Instant.now());
         continuation.setUpdateTime(Instant.now());
         try {
-            // 唯一键 (master_task_id, link, page_count) 防并发重复续采；
-            // 先落子任务再用 $max 抬总数：与对账交错时也不会重复 +1。
             subTaskDao.save(continuation);
         } catch (DuplicateKeyException dke) {
             userInflightQuotaService.release(masterTask.getUserId(), 1);
-            log.info("续采子任务已存在，跳过: masterTaskId={} link={} pageCount={}",
-                    masterTask.getId(), parent.getLink(), parentDepth + 1);
-            return;
+            log.info("{}子任务已存在，跳过: masterTaskId={} link={} pageCount={}",
+                    logLabel, masterTask.getId(), parent.getLink(), pageCount);
+            return false;
         } catch (org.springframework.dao.DuplicateKeyException dke) {
             userInflightQuotaService.release(masterTask.getUserId(), 1);
-            log.info("续采子任务已存在，跳过: masterTaskId={} link={} pageCount={}",
-                    masterTask.getId(), parent.getLink(), parentDepth + 1);
-            return;
+            log.info("{}子任务已存在，跳过: masterTaskId={} link={} pageCount={}",
+                    logLabel, masterTask.getId(), parent.getLink(), pageCount);
+            return false;
         } catch (RuntimeException e) {
             userInflightQuotaService.release(masterTask.getUserId(), 1);
             throw e;
@@ -554,10 +655,19 @@ public class TaskManagementService implements TaskResultListener {
 
         long actual = subTaskDao.countByMasterTaskId(masterTask.getId());
         masterTaskDao.raiseTotalLinksTo(masterTask.getId(), (int) actual);
-        log.info("自动翻页续采: parent={} → child={} pageCount={} cursor={} totalLinks>={}",
-                parent.getId(), continuation.getId(), parentDepth + 1, next.get(), actual);
+        log.info("{}: parent={} → child={} pageCount={} cursor={} sticky={} totalLinks>={}",
+                logLabel, parent.getId(), continuation.getId(), pageCount, pageCursor,
+                stickyRetryCount, actual);
 
         submitSubTask(masterTask, continuation, false);
+        return true;
+    }
+
+    private static String escapeJson(String raw) {
+        if (raw == null) {
+            return "";
+        }
+        return raw.replace("\\", "\\\\").replace("\"", "\\\"");
     }
 
     /** 上一页的有效页码：续采子任务存页码串；首次提交读主任务 requestParams 的 page（缺省 1）。 */
