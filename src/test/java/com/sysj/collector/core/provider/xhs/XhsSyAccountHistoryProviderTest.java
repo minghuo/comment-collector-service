@@ -142,10 +142,10 @@ class XhsSyAccountHistoryProviderTest {
         assertFalse(Boolean.TRUE.equals(entity.getHaseMore()));
         assertNull(entity.getNextUrl());
 
-        // 显式 has_more=true 时即使 cursor 未变也继续（上游权威）
+        // 显式 has_more=true 但 cursor 未变 → 停止（假 hasMore 收敛）
         XhsSyAccountHistoryProvider.applyPaging(entity, moreBody, NEXT_CURSOR);
-        assertTrue(Boolean.TRUE.equals(entity.getHaseMore()));
-        assertEquals(NEXT_CURSOR, entity.getNextUrl());
+        assertFalse(Boolean.TRUE.equals(entity.getHaseMore()));
+        assertNull(entity.getNextUrl());
 
         CommonEntity<AccountHistoryItem> empty = CommonEntity.<AccountHistoryItem>builder()
                 .status(CommonStatusEnum.STATUS_SUCCESS)

@@ -1,6 +1,7 @@
 package com.sysj.collector.core.pipeline;
 
 import com.sysj.collector.core.provider.CommentProvider;
+import com.sysj.collector.core.provider.support.UpstreamTransient;
 import com.sysj.collector.core.router.DynamicProviderRouter;
 import com.sysj.collector.domain.document.PlatformFeatureConfig.ProviderConfig;
 import com.sysj.collector.exception.NonRetryableProviderException;
@@ -162,6 +163,7 @@ public class ProviderInvocationPipeline {
         InvocationContext ctx = newContext(request, provider, providerAttempts, maxProviderAttempts, deadlineAtMs);
         long started = System.nanoTime();
         boolean success = false;
+        Throwable failure = null;
         // 供应商代码在限时阶段可能跑在别的线程上，因此这两个必须是跨线程可见的
         AtomicBoolean attempted = new AtomicBoolean(false);
         // -1 = 还没回填（例如超时后被取消，供应商线程来不及写）；0 = 真的亚毫秒
@@ -172,16 +174,24 @@ public class ProviderInvocationPipeline {
                     : attempt(ctx, call, attempted, providerLatencyMs);
             success = true;
             return entity;
+        } catch (RuntimeException e) {
+            failure = e;
+            throw e;
+        } catch (Error e) {
+            failure = e;
+            throw e;
         } finally {
             long chainMs = (System.nanoTime() - started) / 1_000_000L;
             long providerMs = providerLatencyMs.get();
             // 超时路径下供应商线程可能还没回填 → 退回整链墙钟（此时它必然不小于单次超时，用于慢调用判定是合理的）
             long latencyMs = providerMs >= 0 ? providerMs : chainMs;
             if (attempted.get()) {
-                router.markProviderOutcome(ctx.platformCode(), ctx.featureCode(), provider, latencyMs, success);
+                // Golaxy/尚亿间歇 500/空包：不计入熔断失败率，避免长翻页被瞬时空包打成 OPEN
+                boolean reportSuccess = success || UpstreamTransient.isTransientFailure(failure);
+                router.markProviderOutcome(ctx.platformCode(), ctx.featureCode(), provider, latencyMs, reportSuccess);
                 if (log.isDebugEnabled()) {
-                    log.debug("供应商调用结果: key={} success={} provider={}ms chain={}ms attempts={}/{}",
-                            ctx.supplierKey(), success, providerMs, chainMs,
+                    log.debug("供应商调用结果: key={} success={} reportSuccess={} provider={}ms chain={}ms attempts={}/{}",
+                            ctx.supplierKey(), success, reportSuccess, providerMs, chainMs,
                             ctx.providerAttemptsUsed(), maxProviderAttempts);
                 }
             } else {

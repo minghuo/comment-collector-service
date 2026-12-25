@@ -39,6 +39,16 @@ public final class SyTikHubResponses {
         return n != null && (n == 200 || n == 0);
     }
 
+    /** 空包 / code=500 /「请重试」视为尚亿瞬时故障。 */
+    public static boolean isTransientFailureBody(String body) {
+        if (StringUtils.isBlank(body)) {
+            return true;
+        }
+        String code = CommonParser.getJsonPathOne(body, "$.code");
+        Integer n = CommonTools.stringToInteger(code);
+        return UpstreamTransient.isTransientUpstreamCode(n, message(body));
+    }
+
     public static String message(String body) {
         String msg = CommonParser.getJsonPathOne(body, "$.message");
         if (StringUtils.isBlank(msg)) {
@@ -218,6 +228,12 @@ public final class SyTikHubResponses {
                 .build();
     }
 
+    /** 网络/空包等瞬时失败（带 {@link UpstreamTransient#SY_PREFIX}，可软续采）。 */
+    public static <T> CommonEntity<T> transientFail(String msg) {
+        return fail(CommonStatusEnum.STATUS_ERROR,
+                UpstreamTransient.SY_PREFIX + StringUtils.defaultString(msg));
+    }
+
     public static <T> CommonEntity<T> ok(List<T> items, boolean more, String next) {
         return CommonEntity.<T>builder()
                 .haseMore(more)
@@ -229,7 +245,11 @@ public final class SyTikHubResponses {
 
     public static <T> CommonEntity<T> mapList(String body, Function<String, T> mapper, String... listPaths) {
         if (!isOk(body)) {
-            return fail(CommonStatusEnum.STATUS_ERROR, "上游失败: " + message(body));
+            String detail = "上游失败: " + message(body);
+            if (isTransientFailureBody(body)) {
+                return fail(CommonStatusEnum.STATUS_ERROR, UpstreamTransient.SY_PREFIX + detail);
+            }
+            return fail(CommonStatusEnum.STATUS_ERROR, detail);
         }
         String data = dataJson(body);
         List<String> raw = firstList(body, listPaths);
@@ -262,6 +282,11 @@ public final class SyTikHubResponses {
                 more = true;
                 next = p;
             }
+        }
+        // 假 hasMore：本页 0 条强制结束（调用方仍可事后覆盖 nextUrl/hasMore）
+        if (more && items.isEmpty()) {
+            more = false;
+            next = null;
         }
         // 保留 more=true 且 next 暂空：允许调用方事后补 nextUrl（微信 is_end/next_offset、B站 page+1 等）
         return ok(items, more, more ? StringUtils.trimToNull(next) : null);

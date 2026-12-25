@@ -82,9 +82,10 @@ public class BiliSyCommentProvider implements CommentProvider {
                 return entity;
             }
             // data.cursor 是对象：通用 mapList 读不到 is_end / pagination_reply.next_offset
-            boolean more = SyTikHubResponses.biliCommentHasMore(body);
+            boolean pageHadItems = entity.getDataList() != null && !entity.getDataList().isEmpty();
+            boolean more = pageHadItems && SyTikHubResponses.biliCommentHasMore(body);
             String next = SyTikHubResponses.biliCommentNextOffset(body);
-            if (more && StringUtils.isNotBlank(next)) {
+            if (more && StringUtils.isNotBlank(next) && !StringUtils.equals(next, cursor)) {
                 entity.setHaseMore(true);
                 entity.setNextUrl(next);
             } else {
@@ -94,7 +95,7 @@ public class BiliSyCommentProvider implements CommentProvider {
             return entity;
         } catch (Exception e) {
             log.warn("[bili-sy] failed: {}", e.getMessage());
-            return SyTikHubResponses.fail(CommonStatusEnum.STATUS_ERROR, e.getMessage());
+            return SyTikHubResponses.transientFail(e.getMessage());
         }
     }
 

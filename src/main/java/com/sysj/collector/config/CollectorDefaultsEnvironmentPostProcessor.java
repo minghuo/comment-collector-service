@@ -51,6 +51,7 @@ public class CollectorDefaultsEnvironmentPostProcessor implements EnvironmentPos
         m.put("collector.task.sub-retry-initial-delay-ms", CollectorDefaults.SUB_RETRY_INITIAL_DELAY_MS);
         m.put("collector.task.auto-paging.enabled", CollectorDefaults.AUTO_PAGING_ENABLED);
         m.put("collector.task.auto-paging.max-pages", CollectorDefaults.AUTO_PAGING_MAX_PAGES);
+        m.put("collector.task.auto-paging.sticky-max-retries", CollectorDefaults.AUTO_PAGING_STICKY_MAX_RETRIES);
         m.put("collector.task.per-user-inflight-limit", CollectorDefaults.PER_USER_INFLIGHT_LIMIT);
         m.put("collector.task.per-user-inflight-key-ttl-seconds", CollectorDefaults.PER_USER_INFLIGHT_KEY_TTL_SECONDS);
         m.put("collector.task.per-user-inflight-fail-closed", CollectorDefaults.PER_USER_INFLIGHT_FAIL_CLOSED);

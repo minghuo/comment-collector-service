@@ -82,14 +82,15 @@ public class DouyinSyCommentProvider implements CommentProvider {
             if (entity.getStatus() != CommonStatusEnum.STATUS_SUCCESS) {
                 return entity;
             }
-            boolean more = SyTikHubResponses.hasMore(body)
-                    || SyTikHubResponses.hasMore(SyTikHubResponses.dataJson(body));
+            boolean pageHadItems = entity.getDataList() != null && !entity.getDataList().isEmpty();
+            boolean more = pageHadItems && (SyTikHubResponses.hasMore(body)
+                    || SyTikHubResponses.hasMore(SyTikHubResponses.dataJson(body)));
             entity.setHaseMore(more);
             entity.setNextUrl(more ? String.valueOf(page + 1) : null);
             return entity;
         } catch (Exception e) {
             log.warn("[douyin-sy] failed: {}", e.getMessage());
-            return SyTikHubResponses.fail(CommonStatusEnum.STATUS_ERROR, e.getMessage());
+            return SyTikHubResponses.transientFail(e.getMessage());
         }
     }
 

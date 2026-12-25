@@ -146,6 +146,9 @@ public class ConfigBootstrapService implements ApplicationRunner {
                     String.valueOf(CollectorDefaults.AUTO_PAGING_ENABLED), "自动翻页全局默认（任务级 autoPage 优先）"),
             new ConfigSeed("collector.task.auto-paging.max-pages",
                     String.valueOf(CollectorDefaults.AUTO_PAGING_MAX_PAGES), "单链接最大翻页深度"),
+            new ConfigSeed("collector.task.auto-paging.sticky-max-retries",
+                    String.valueOf(CollectorDefaults.AUTO_PAGING_STICKY_MAX_RETRIES),
+                    "Golaxy 瞬时失败同游标软续采次数上限"),
             // 完成回调
             new ConfigSeed("collector.callback.enabled",
                     String.valueOf(CollectorDefaults.CALLBACK_ENABLED), "主任务完成回调开关"),

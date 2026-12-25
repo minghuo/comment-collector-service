@@ -32,6 +32,8 @@ public final class CollectorDefaults {
     public static final long SUB_RETRY_INITIAL_DELAY_MS = 20_000L;
     public static final boolean AUTO_PAGING_ENABLED = false;
     public static final int AUTO_PAGING_MAX_PAGES = 10;
+    /** Golaxy 瞬时 500/空包同游标软续采次数上限 */
+    public static final int AUTO_PAGING_STICKY_MAX_RETRIES = 3;
     public static final int PER_USER_INFLIGHT_LIMIT = 0;
     public static final long PER_USER_INFLIGHT_KEY_TTL_SECONDS = 604_800L;
     public static final boolean PER_USER_INFLIGHT_FAIL_CLOSED = false;

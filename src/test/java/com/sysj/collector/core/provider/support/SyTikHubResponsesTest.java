@@ -83,4 +83,19 @@ class SyTikHubResponsesTest {
         assertEquals("NEXT_OFF", entity.getNextUrl());
         assertEquals(1, entity.getDataList().size());
     }
+
+    @Test
+    @DisplayName("mapList：code=500 → SY_TRANSIENT；空列表假 hasMore 收敛")
+    void mapListTransientAndEmptyClamp() {
+        CommonEntity<String> fail = SyTikHubResponses.mapList(
+                "{\"code\":500,\"message\":\"请重试\"}", s -> s, "$.data.replies");
+        assertEquals(CommonStatusEnum.STATUS_ERROR, fail.getStatus());
+        assertTrue(fail.getMsg().contains(UpstreamTransient.SY_PREFIX));
+
+        String emptyMore = "{\"code\":200,\"data\":{\"has_more\":true,\"replies\":[],\"cursor\":\"c2\"}}";
+        CommonEntity<String> empty = SyTikHubResponses.mapList(emptyMore, s -> s, "$.data.replies");
+        assertEquals(CommonStatusEnum.STATUS_SUCCESS, empty.getStatus());
+        assertFalse(Boolean.TRUE.equals(empty.getHaseMore()));
+        assertNull(empty.getNextUrl());
+    }
 }

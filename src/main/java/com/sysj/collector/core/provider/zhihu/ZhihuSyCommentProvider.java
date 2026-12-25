@@ -79,17 +79,20 @@ public class ZhihuSyCommentProvider implements CommentProvider {
             String next = nextOffset(body);
             boolean ended = SyTikHubResponses.isTruthy(SyTikHubResponses.firstText(body,
                     "$.data.paging.is_end", "$.paging.is_end", "$.data.is_end", "$.is_end"));
-            boolean more = !ended && StringUtils.isNotBlank(next) && !StringUtils.equals(next, offset);
-            if (!more && !ended && entity.getDataList() != null && !entity.getDataList().isEmpty()) {
-                // 部分响应只有 has_more
-                more = SyTikHubResponses.hasMore(body) && StringUtils.isNotBlank(next);
+            boolean pageHadItems = entity.getDataList() != null && !entity.getDataList().isEmpty();
+            boolean more = pageHadItems && !ended
+                    && StringUtils.isNotBlank(next) && !StringUtils.equals(next, offset);
+            if (!more && pageHadItems && !ended) {
+                // 部分响应只有 has_more：仍要求 next 相对 offset 前进
+                more = SyTikHubResponses.hasMore(body) && StringUtils.isNotBlank(next)
+                        && !StringUtils.equals(next, offset);
             }
             entity.setHaseMore(more);
             entity.setNextUrl(more ? next : null);
             return entity;
         } catch (Exception e) {
             log.warn("[zhihu-sy] failed: {}", e.getMessage());
-            return SyTikHubResponses.fail(CommonStatusEnum.STATUS_ERROR, e.getMessage());
+            return SyTikHubResponses.transientFail(e.getMessage());
         }
     }
 
